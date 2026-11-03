@@ -60,6 +60,7 @@ void MainComponent::duplicateProfile() {
     if (!library.selected() || getNumRows() >= 128) return;
     const auto writable = recoverProfileLibrary(); if (writable.failed()) { showError(writable.getErrorMessage()); return; }
     saveSelectedPreset(); auto copy = *library.selected(); copy.id = juce::Uuid().toString(); copy.name = (copy.name + " copy").substring(0, 256);
+    copy.trayCycle = false;
     library.presets.push_back(std::move(copy)); selectPreset(getNumRows() - 1);
     logs.event("profile", "profile.duplicated", "[Profile] Listening profile duplicated", "success", fields({{"profile_id", library.selectedId}}));
 }
@@ -87,7 +88,7 @@ juce::Result MainComponent::importBackup(const juce::File& file) {
     saveSelectedPreset(); int selected = getNumRows();
     for (auto& p : restored.presets) {
         if (p.id == restored.selectedId) selected = getNumRows();
-        p.id = juce::Uuid().toString(); library.presets.push_back(std::move(p));
+        p.id = juce::Uuid().toString(); p.trayCycle = false; library.presets.push_back(std::move(p));
     }
     selectPreset(selected); status = "Backup imported; existing profiles preserved";
     logs.event("profile", "profile.backup.imported", "[Profile] Portable backup imported", "success", fields({{"profiles", static_cast<int>(restored.presets.size())}}));
@@ -110,7 +111,8 @@ void MainComponent::toggleBypass() {
 }
 juce::String MainComponent::trayDescription() const {
     return "Soundee | " + (library.selected() ? library.selected()->name : juce::String("Flat response")) + " | "
-        + (bypassButton.getToggleState() ? "bypassed" : nativeReading.connected ? "processing" : systemState.configured ? "configured" : "off");
+        + (bypassButton.getToggleState() ? "bypassed" : nativeReading.connected ? "processing" : systemState.configured ? "configured" : "off")
+        + (library.traySwitchEnabled ? " | Click: next profile; right-click: open" : " | Click: open");
 }
 void MainComponent::recordDesktopEvent(const juce::String& name, const juce::String& message) { logs.event("desktop", name, "[Desktop] " + message); }
 void MainComponent::setCloseToTray(bool enabled) { closeToTray = enabled; saveSettings(); }

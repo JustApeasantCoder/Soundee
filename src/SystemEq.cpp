@@ -248,6 +248,9 @@ juce::Result SystemEq::disable(const juce::File& directory) {
     auto backups = directory.getChildFile("Soundee/backups"); if (backups.createDirectory().failed()) return juce::Result::fail("Unable to back up config.txt before disabling.");
     if (!backups.getChildFile("config-disabled-" + juce::Uuid().toString() + ".txt").replaceWithData(original.getData(), original.getSize()))
         return juce::Result::fail("Unable to back up config.txt before disabling.");
+    juce::MemoryBlock currentRoot;
+    if (!root.loadFileAsData(currentRoot) || currentRoot != original)
+        return juce::Result::fail("config.txt changed while disabling Soundee. The newer settings were preserved; retry disabling.");
     return atomicWrite(root, edited) ? juce::Result::ok() : juce::Result::fail("Unable to disable system EQ; the original configuration was preserved.");
 }
 juce::var SystemEq::runChecks(const Profile& profile, const juce::File& folder) {

@@ -8,7 +8,8 @@ juce::String MainComponent::getTooltipForRow(int index) {
     if (index < 0 || index >= getNumRows()) return {};
     const auto& preset = library.presets[static_cast<size_t>(index)];
     return preset.name + "\n" + (preset.outputName.isEmpty() ? "No playback device linked" : preset.outputName)
-        + "\n" + (preset.calibrationPath.isEmpty() ? "Flat response with optional custom EQ" : "Calibration with optional custom EQ");
+        + "\n" + (preset.calibrationPath.isEmpty() ? "Flat response with optional custom EQ" : "Calibration with optional custom EQ")
+        + (preset.trayCycle ? "\nTray cycle: " + juce::String(preset.trayActiveVolume) + "% entering / " + juce::String(preset.trayInactiveVolume) + "% leaving" : juce::String());
 }
 void MainComponent::paintListBoxItem(int index, juce::Graphics& g, int width, int height, bool selected) {
     if (index < 0 || index >= getNumRows()) return;
@@ -22,7 +23,7 @@ void MainComponent::paintListBoxItem(int index, juce::Graphics& g, int width, in
     g.drawText(preset.outputName.isEmpty() ? "No playback device linked" : preset.outputName, 16, 41, width - 32, 22, juce::Justification::centredLeft, true);
     const bool calibrated = preset.calibrationPath.isNotEmpty();
     g.setColour(selected ? ui::accent : ui::muted); g.setFont(12.f);
-    g.drawText(calibrated ? "Calibrated / stereo" : "Flat / stereo", 16, 72, width - 32, 21, juce::Justification::centredLeft);
+    g.drawText(juce::String(calibrated ? "Calibrated / stereo" : "Flat / stereo") + (preset.trayCycle ? " / Tray " + juce::String(preset.trayActiveVolume) + "%" : juce::String()), 16, 72, width - 32, 21, juce::Justification::centredLeft);
 
 }
 void MainComponent::selectedRowsChanged(int index) { if (!updatingControls) selectPreset(index); }
@@ -119,8 +120,8 @@ void MainComponent::rebuildProfileList() {
     }
     linkedOutput.setSelectedId(selected, juce::dontSendNotification); repaint();
 }
-void MainComponent::selectPreset(int index, bool automatic) {
-    if (index < 0 || index >= getNumRows()) return;
+juce::Result MainComponent::selectPreset(int index, bool automatic, bool reportErrors) {
+    if (index < 0 || index >= getNumRows()) return juce::Result::fail("This listening profile is no longer available.");
     const auto previousProfileId = library.selectedId;
     if (pendingProfileId.isNotEmpty() && library.presets[static_cast<size_t>(index)].id != pendingProfileId)
         pendingActivationCancelled = true;
@@ -153,16 +154,21 @@ void MainComponent::selectPreset(int index, bool automatic) {
     histories[library.selectedId].commit(settings()); nativeClipResetAt = 0;
     refreshBandControls(); rebuildProfileList(); resized();
     { juce::ScopedValueSetter<bool> changing(switchingPreset, true); rebuild(); }
-    syncPresetOutput(); saveSettings();
-    status = missing ? "Calibration unavailable. Flat response + custom EQ is active for this profile."
+    const auto synchronized = syncPresetOutput(reportErrors); saveSettings();
+    status = synchronized.failed() ? synchronized.getErrorMessage()
+        : missing ? "Calibration unavailable. Flat response + custom EQ is active for this profile."
         : profile->flatResponse ? "Flat response | add calibration later or create a custom EQ."
         : "Calibration ready | " + profile->name;
-    logs.event("profile", "profile.selection.changed", "[Profile] Listening profile selected", missing ? "degraded" : "success",
+    if (synchronized.wasOk() && systemEnabled && !noDevice && !systemState.configured)
+        status += " Use System-wide EQ to enable this output.";
+    logs.event("profile", "profile.selection.changed", "[Profile] Listening profile selected", missing || synchronized.failed() ? "degraded" : "success",
         fields({{"profile_id", chosen.id}, {"endpoint_guid", chosen.outputGuid}, {"automatic", automatic},
-            {"calibration_available", !profile->flatResponse}, {"custom_bands", static_cast<int>(customBands.size())}}), {}, -1,
-        missing ? "calibration_unavailable" : "");
-    if (automatic && library.selectedId != previousProfileId && onAutomaticProfileChanged)
+            {"calibration_available", !profile->flatResponse}, {"custom_bands", static_cast<int>(customBands.size())},
+            {"output_sync_succeeded", synchronized.wasOk()}}), {}, -1,
+        synchronized.failed() ? "output_sync_failed" : missing ? "calibration_unavailable" : "");
+    if (synchronized.wasOk() && automatic && library.selectedId != previousProfileId && onAutomaticProfileChanged)
         onAutomaticProfileChanged(missing ? chosen.name + " (calibration unavailable)" : chosen.name, chosen.outputName);
+    return synchronized;
 }
 void MainComponent::addFlatPreset(const OutputEndpoint& output, bool automatic) {
     if (getNumRows() >= 128) { status = "Up to 128 listening profiles are supported."; return; }
@@ -183,8 +189,8 @@ void MainComponent::handleDefaultOutput(const OutputEndpoint& output) {
     }
     rebuildProfileList();
 }
-void MainComponent::syncPresetOutput() {
-    if (noDevice || !profile) return;
+juce::Result MainComponent::syncPresetOutput(bool reportErrors) {
+    if (noDevice || !profile) return juce::Result::ok();
     const auto* preset = library.selected(); OutputEndpoint selected;
     if (preset) for (const auto& output : availableOutputs) if (output.guid.equalsIgnoreCase(preset->outputGuid)) { selected = output; break; }
     auto meterOutput = selected;
@@ -192,16 +198,16 @@ void MainComponent::syncPresetOutput() {
     if (meterEndpointId != meterOutput.id) meterPanel.reset();
     meterEndpointId = meterOutput.id;
     if (windowsMeter) windowsMeter->selectEndpoint(meterEndpointId);
-    if (!systemEnabled) { refreshSystemEq(); return; }
+    if (!systemEnabled) { refreshSystemEq(); return juce::Result::ok(); }
     systemDirectory = SystemEq::configDirectory();
     if (!selected.apoInstalled || selected.effectsDisabled || selected.guid.isEmpty()) {
         if (SystemEq::state(systemDirectory).configured) {
             const auto disabled = SystemEq::disable(systemDirectory);
-            if (disabled.failed()) { showError(disabled.getErrorMessage()); return; }
+            if (disabled.failed()) { if (reportErrors) showError(disabled.getErrorMessage()); return disabled; }
         }
-        refreshSystemEq(); status = "Profile selected | use System-wide EQ to enable this output."; return;
+        refreshSystemEq(); status = "Profile selected | use System-wide EQ to enable this output."; return juce::Result::ok();
     }
-    systemOutput = selected; updateSystemEq();
+    systemOutput = selected; return updateSystemEq(reportErrors);
 }
 void MainComponent::addEqBand(double f, double gain) {
     if (customBands.size() >= 12) { status = "A custom EQ supports up to 12 bands."; return; }
@@ -285,6 +291,7 @@ void MainComponent::showMenu() {
     menu.addSeparator(); menu.addSectionHeader("Tools & diagnostics"); menu.addItem(3, "Open diagnostic logs"); menu.addItem(11, "Compare SoundID / Soundee recordings"); menu.addItem(12, "Verify installed EQ backend", !verification);
     menu.addSeparator(); menu.addSectionHeader("App settings"); menu.addItem(13, "Start with Windows", true, StartupRegistration::enabled()); menu.addItem(14, "Minimize and close to tray", true, closeToTray);
     menu.addItem(15, "Meter combined Windows output", true, meterWindowsMix);
+    menu.addItem(16, "Tray profile switching...", libraryWritable);
     auto safe = juce::Component::SafePointer<MainComponent>(this);
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&menuButton), [safe](int item) {
         if (!safe) return;
@@ -298,6 +305,7 @@ void MainComponent::showMenu() {
         }
         if (item == 14) safe->setCloseToTray(!safe->closesToTray());
         if (item == 15) { safe->meterWindowsMix = !safe->meterWindowsMix; safe->meterPanel.reset(); safe->saveSettings(); }
+        if (item == 16) safe->showTraySettings();
         if (item == 5 && safe->library.selected()) {
             auto* dialog = new juce::AlertWindow("Rename profile", "Choose a name for this listening profile.", juce::MessageBoxIconType::NoIcon);
             dialog->addTextEditor("name", safe->library.selected()->name); dialog->addButton("Save", 1); dialog->addButton("Cancel", 0);

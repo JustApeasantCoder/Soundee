@@ -36,6 +36,9 @@ public:
     void toggleBypass();
     juce::String trayDescription() const;
     void recordDesktopEvent(const juce::String&, const juce::String&);
+    bool traySwitchEnabled() const { return library.traySwitchEnabled; }
+    void cycleTrayProfile();
+    void showTraySettings();
 private:
     void timerCallback() override;
     void chooseProfile();
@@ -43,14 +46,14 @@ private:
     void showSystemEq();
     void enableSystemEq(const OutputEndpoint&);
     void disableSystemEq();
-    void updateSystemEq();
+    juce::Result updateSystemEq(bool reportErrors = true);
     void refreshSystemEq();
     void setupBackend();
     juce::String systemEqDescription() const;
     void rebuild();
     Settings settings() const;
     void showError(const juce::String&);
-    void saveSettings();
+    juce::Result saveSettings();
     juce::Rectangle<float> graphBounds() const;
     int getNumRows() override;
     void paintListBoxItem(int, juce::Graphics&, int, int, bool) override;
@@ -62,12 +65,17 @@ private:
     void prepareEndpointActivation(const OutputEndpoint&);
     void refreshLibraryAccess();
     void runReviewRegressionChecks(const juce::File&);
+    void runTrayProfileChecks(const juce::File&);
     void saveSelectedPreset();
-    void selectPreset(int, bool automatic = false);
+    juce::Result selectPreset(int, bool automatic = false, bool reportErrors = true);
     void addFlatPreset(const OutputEndpoint& = {}, bool automatic = false);
     void rebuildProfileList();
     void handleDefaultOutput(const OutputEndpoint&);
-    void syncPresetOutput();
+    juce::Result syncPresetOutput(bool reportErrors = true);
+    juce::Result saveTrayConfiguration(const ListeningProfiles&);
+    juce::Result cycleTrayProfileWith(std::vector<OutputEndpoint>,
+        const std::function<juce::Result(const juce::String&, int, int)>&,
+        const std::function<juce::Result(int)>& select = {});
     void addEqBand(double frequency = 1000, double gain = 0);
     void refreshBandControls();
     void bandControlsChanged();

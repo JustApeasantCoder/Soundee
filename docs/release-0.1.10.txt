@@ -1,0 +1,29 @@
+Soundee 0.1.10 adds tray profile switching with Windows output selection and saved volumes for each profile.
+
+- Open More > Tray profile switching, or right-click the tray icon and choose Tray profile switching. Select the profiles to cycle through and enable the option.
+- Left-click cycles through checked profiles in sidebar order and switches the Windows default playback device. Right-click > Open Soundee still opens the window.
+- Each profile has adjustable When leaving and When entering volumes, from 0% to 100%. Defaults are 0% leaving and 30% entering. Nonzero entering volumes unmute the destination.
+- Disconnected outputs are skipped and identified in the settings dialog. Switching also works with Follow Windows output disabled.
+- Failed Windows switches restore and verify the previous audio state. EQ failures are reported separately, without a misleading success notification.
+- Settings Save commits typed volume values and keeps the dialog open if the disk write fails. Imported and duplicated profiles stay outside an existing tray cycle until selected.
+- The tray menu follows the icon's position, including its overflow panel. Automatic profile notifications and minimize/close-to-tray behavior are retained.
+- Additional fixes protect newer APO configuration edits during disable and prevent invalid recording comparison results for extreme floating-point WAV levels.
+
+Downloads
+
+- Soundee-0.1.10-win64-setup.exe: per-user installer for Windows 10/11 x64, with Start menu shortcuts and an uninstaller.
+- Soundee-0.1.10-win64.zip: portable edition; extract the complete folder and keep the executables and DSP DLL together.
+- Soundee-0.1.10-source.zip: corresponding Soundee and pinned JUCE 9.0.3 source, licenses and build instructions. Personal calibration recordings and saved profiles are excluded.
+- Soundee-0.1.10-SHA256SUMS.txt: SHA-256 checksums for the three downloads.
+
+The application and installer are unsigned, as in the previous release. Windows may display an unknown-publisher or SmartScreen prompt.
+
+Equalizer APO setup remains a separate step for each output you want to equalize. Switching the Windows device does not install its audio backend. Applications pinned to a specific output, ASIO, exclusive playback and raw audio can behave differently from shared-mode playback.
+
+Validation
+
+- Release build and all four automated suites passed: Core, UI, SystemEq and Desktop.
+- Switch checks cover all 13 simulated failure points, verified restoration, shared/disconnected outputs, profile volume persistence, failed saves, typed edits and EQ error reporting.
+- Local upgrade from 0.1.9 to 0.1.10 completed successfully. All 29 installed payload files matched their packaged SHA-256 hashes; saved settings and active APO configuration were preserved.
+- The installed application passed all 24 core checks and isolated installed-backend verification. Maximum native-reference response error was approximately 0.000005764 dB; maximum ideal-curve deviation was approximately 0.049446458 dB. No audio was played by these checks and the active EQ configuration was preserved.
+- Automated checks do not replace listening and driver-specific validation on other hardware.

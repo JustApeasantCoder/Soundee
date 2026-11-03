@@ -59,7 +59,8 @@ If a saved calibration cannot be loaded, that profile uses flat correction
 plus its own custom EQ, while preserving the original path for recovery.
 
 Turning Follow Windows output off keeps the selected profile. Choosing a
-profile does not change the Windows default device. Existing headphone outputs
+profile in the sidebar does not change the Windows default device. Tray profile
+switching, described below, can change it. Existing headphone outputs
 start with flat placeholders; their calibration can be imported later.
 
 Meters and clipping
@@ -165,7 +166,7 @@ Enable / update EQ attaches APO to the selected output if needed, using the
 native setup helper and Windows' administrator prompt. It preserves the
 driver's original effects using APO's own installation code and registry
 backups. Newly attached effects may require restarting Windows audio or
-Windows. Soundee does not restart audio, reboot, or change the default output.
+Windows. Backend setup does not restart audio, reboot, or change the default output.
 Ensure the applications you want to calibrate use the selected speaker output.
 
 The configuration selects the endpoint by GUID, applies separate L/R curves
@@ -216,13 +217,46 @@ Tray and Windows startup
 -------------------------
 Minimize and Close hide the window in the system tray when Minimize and close
 to tray is enabled in the More menu, so device following continues. Click the
-tray icon to reopen. Its right-click menu offers Open, Bypass, Start with Windows
-and Exit. With this option off, Minimize uses the taskbar and Close exits Soundee.
+tray icon to reopen, unless Tray profile switching is enabled. Its right-click
+menu offers Open, Bypass, Tray profile switching, Start with Windows and Exit.
+With this option off, Minimize uses the taskbar and Close exits Soundee.
 Automatic profile changes request a Windows notification naming the profile
 and playback output. Windows notification settings can suppress these messages.
 Exit stops the controller while the last system EQ configuration remains active.
 Start with Windows is opt-in and registers this executable for the current user;
 it starts hidden with --background. Re-enable it after moving the application.
+
+Open More > Tray profile switching (or the tray's right-click menu) to choose
+two or more profiles and enable Left-click tray icon to switch profiles.
+Link each profile to its Playback device in the main window first. Left-click
+then cycles through only the checked profiles, in sidebar order, and changes
+the Windows default playback output, including the communications default.
+The window stays hidden. Right-click > Open Soundee still opens the window.
+Turning tray switching off restores left-click to opening Soundee.
+
+Each profile has its own When leaving and When entering Windows volume,
+editable from 0% to 100%. Defaults are 0% leaving and 30% entering. For example,
+set speakers to 25% entering and headphones to 45% entering; clicking the tray
+mutes the output you leave and activates the next profile at its saved volume.
+0% also mutes the endpoint; a nonzero volume unmutes it. These are Windows
+device volumes, separate from EQ headroom and Output gain offset. They apply
+only when switching through the tray, not on startup, sidebar selection, or
+when following a Windows output change. Profiles sharing an output apply only
+the entering volume when switching between them.
+
+Disconnected devices are skipped. If no other selected profile is available,
+Soundee keeps the current profile/output and reports the problem. A Windows
+switch failure restores the prior default outputs and volume/mute settings;
+if restoration fails, the error asks you to check Windows Sound settings.
+Applications pinned to a specific output may keep using that output.
+Tray switching works with Follow Windows output on or off. System-wide EQ
+still requires backend setup for each output you want to equalize.
+Tray profile membership and both volumes persist with each profile and are
+included in portable backups. New and duplicated profiles are excluded from
+the cycle until selected. Imported profiles also stay excluded from an existing
+cycle while retaining their saved volumes. The feature is disabled for older
+saved libraries. A failed settings save keeps the dialog open for retry and
+leaves the current tray configuration unchanged.
 
 Verification and SoundID comparison
 -----------------------------------

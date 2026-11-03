@@ -283,9 +283,9 @@ void MainComponent::rebuild() {
     healthLabel.setTooltip(processingDescription());
     if (systemEnabled && !switchingPreset) syncPresetOutput();
 }
-void MainComponent::saveSettings() {
+juce::Result MainComponent::saveSettings() {
     saveSelectedPreset();
-    if (!preferences) return;
+    if (!preferences) return juce::Result::ok();
     if (profile) preferences->setValue("profile", profile->source.getFullPathName());
     preferences->setValue("amount", amount.getValue()); preferences->setValue("boost", boost.getValue());
     preferences->setValue("low", low.getValue()); preferences->setValue("high", high.getValue());
@@ -294,7 +294,8 @@ void MainComponent::saveSettings() {
     preferences->setValue("systemEnabled", systemEnabled);
     preferences->setValue("closeToTray", closeToTray);
     preferences->setValue("meterWindowsMix", meterWindowsMix);
-    preferences->saveIfNeeded();
+    if (preferences->saveIfNeeded()) return juce::Result::ok();
+    return juce::Result::fail("Unable to save Soundee settings. Check that the settings folder is writable, then retry.");
 }
 void MainComponent::timerCallback() {
     if (backendDownload && !backendDownload->isThreadRunning()) {
@@ -429,8 +430,13 @@ void MainComponent::refreshSystemEq() {
         bypassButton.setToggleState(systemState.bypassed, juce::dontSendNotification);
     }
 }
-void MainComponent::updateSystemEq() {
-    if (noDevice || !profile || systemDirectory == juce::File() || !systemOutput.apoInstalled) return;
+juce::Result MainComponent::updateSystemEq(bool reportErrors) {
+    if (noDevice) return juce::Result::ok();
+    if (!profile || systemDirectory == juce::File() || !systemOutput.apoInstalled) {
+        const auto unavailable = juce::Result::fail("System EQ is unavailable for this output. Open System-wide EQ to set it up.");
+        if (reportErrors) showError(unavailable.getErrorMessage());
+        return unavailable;
+    }
     const auto start = juce::Time::getMillisecondCounterHiRes(); const auto request = juce::Uuid().toString();
     const auto result = SystemEq::configure(systemDirectory, systemOutput, *profile, settings(), bypassButton.getToggleState(), rate.load());
     logs.event("system_eq", result.wasOk() ? "system_eq.configuration.updated" : "system_eq.configuration.failed",
@@ -443,8 +449,9 @@ void MainComponent::updateSystemEq() {
             {"headroom_offset_db", settings().headroomOffset}, {"preamp_db", appliedHeadroomDb(*profile, settings(), rate.load())},
             {"limiter_enabled", settings().limiterEnabled}, {"sample_rate", rate.load()}}), request,
         juce::Time::getMillisecondCounterHiRes() - start, result.wasOk() ? "" : "configuration_write_failed");
-    if (result.failed()) showError(result.getErrorMessage());
+    if (result.failed()) { refreshSystemEq(); if (reportErrors) showError(result.getErrorMessage()); }
     else { refreshSystemEq(); status = "System correction updated | " + systemOutput.name; }
+    return result;
 }
 void MainComponent::enableSystemEq(const OutputEndpoint& chosen) {
     if (endpointProcess || backendDownload || installerProcess) return;

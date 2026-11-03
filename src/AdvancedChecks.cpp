@@ -7,6 +7,7 @@
 #include "ProfileArchive.h"
 #include "ResponseComparison.h"
 #include "DesktopIntegration.h"
+#include "OutputSwitch.h"
 #include "Diagnostics.h"
 #include <stdexcept>
 #include <cmath>
@@ -57,6 +58,7 @@ void runAdvancedChecks(const Profile& calibration, const juce::File& folder, juc
     juce::File retained; require(ProfileArchive::retainCalibration(fixtureSource, folder.getChildFile("retained-test"), retained).wasOk(), "Calibration retention failed");
     require(fixtureSource.deleteFile() && retained.existsAsFile(), "Retained calibration depends on original file");
     preset.calibrationPath = retained.getFullPathName(); preset.settings.headroomOffset = 4; preset.settings.limiterEnabled = true;
+    preset.trayCycle = true; preset.trayActiveVolume = 46; preset.trayInactiveVolume = 2; library.traySwitchEnabled = true;
     preset.snapshotA = preset.settings; preset.snapshotB = Settings(); library.presets = {preset}; library.select(0);
     const auto bundle = folder.getChildFile("fixture.soundee");
     require(ProfileArchive::write(library, bundle).wasOk(), "Portable profile backup failed");
@@ -64,6 +66,8 @@ void runAdvancedChecks(const Profile& calibration, const juce::File& folder, juc
     require(ProfileArchive::read(bundle, folder.getChildFile("imported-test"), imported).wasOk(), "Portable profile restore failed");
     require(imported.selected()->snapshotA && imported.selected()->snapshotB && imported.selected()->settings.limiterEnabled
         && imported.selected()->snapshotA->headroomOffset == 4, "Backup lost limiter or A/B snapshots");
+    require(imported.traySwitchEnabled && imported.selected()->trayCycle && imported.selected()->trayActiveVolume == 46
+        && imported.selected()->trayInactiveVolume == 2, "Backup lost per-profile tray settings");
     require(juce::SHA256(juce::File(imported.selected()->calibrationPath)) == juce::SHA256(retained), "Backup altered calibration data");
     const auto previous = imported.serialize(); folder.getChildFile("broken.soundee").replaceWithText("bad archive");
     require(ProfileArchive::read(folder.getChildFile("broken.soundee"), folder.getChildFile("imported-test"), imported).failed()
@@ -127,6 +131,10 @@ void runAdvancedChecks(const Profile& calibration, const juce::File& folder, juc
     require(static_cast<bool>(compared["passed"]), "Recording comparison failed"); passed.add("Recording comparison and offline test WAV generation");
     const auto startup = StartupRegistration::runChecks(folder);
     require(static_cast<bool>(startup["passed"]), "Startup registration round trip failed"); passed.add("Windows startup quoting and reversible registration using a private test key");
+    const auto outputSwitch = OutputSwitch::runChecks();
+    require(static_cast<bool>(outputSwitch["passed"]), "Windows output switching regressions failed");
+    require(folder.getChildFile("output-switch-result.json").replaceWithText(juce::JSON::toString(outputSwitch)), "Cannot save output switch checks");
+    passed.add("Windows output switching, custom volumes, shared devices, disconnected devices and rollback at every failure point");
     folder.getChildFile("advanced-result.json").replaceWithText(juce::JSON::toString(fields({{"passed", true}, {"checks", passed.size()}, {"native_processing_confirmed", live.connected}})));
 }
 }

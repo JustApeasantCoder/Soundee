@@ -1,0 +1,106 @@
+Soundee review - 3 November 2026
+================================
+
+Scope
+-----
+Reviewed the current tray/profile changes and their interaction with profile
+selection, automatic Windows following, settings persistence, portable backups,
+APO configuration and teardown, metering/native DSP, calibration parsing,
+recording comparison, desktop lifecycle, and build/package scripts.
+
+Changes made
+------------
+1. EQ errors after a tray switch (P2)
+   Profile selection previously discarded the result of updating system EQ.
+   The tray then overwrote the error with a success status/notification.
+   EQ synchronization now returns its result through profile selection. The
+   tray reports that the Windows output changed but the EQ update failed,
+   without issuing a success notification. Failed writes refresh the displayed
+   backend state from disk. Missing calibration and outputs needing setup are
+   also identified in the tray status/notification.
+   Sources: ProfileControls.cpp, MainComponent.cpp, TrayProfiles.cpp.
+
+2. Failed settings saves (P2)
+   The tray dialog previously closed after a failed disk write, leaving an
+   active configuration that would disappear after restart. A failed save now
+   keeps the dialog open, reports the error, and restores the previous live
+   tray configuration. Successful saves were checked by reopening the settings
+   file and restoring the library. Typed volume edits are explicitly committed
+   before reading the controls for Save.
+   Sources: TrayProfiles.cpp, MainComponent.cpp.
+
+3. Imported profiles joining a configured cycle (P2)
+   Imported copies inherited tray membership from a backup and could therefore
+   expand an existing active cycle without being selected in its settings.
+   Imported copies now retain their saved volumes but start outside the cycle.
+   Original profiles, volume values and backup metadata remain intact.
+   Sources: EqWorkflow.cpp, TrayProfiles.cpp.
+
+4. Audio rollback verification (P2)
+   Failure recovery previously rewrote both endpoints even if only one had been
+   changed and relied solely on successful Windows setter return codes.
+   Recovery now tracks individual changed endpoints/default roles, restores
+   only those entries, and reads back the resulting defaults and volume/mute
+   states. An unsuccessful restoration asks the user to check Windows Sound.
+   Sources: OutputSwitch.cpp.
+
+5. Concurrent APO edits during disable (P2)
+   Disabling now checks config.txt again after writing its backup and aborts
+   if another program changed the file during that work. This matches the
+   existing activation check; it is a best-effort concurrency check rather
+   than a lock on third-party editors.
+   Sources: SystemEq.cpp.
+
+6. Invalid recording comparison results (P2)
+   A finite, high-amplitude floating-point WAV reproduced a NaN comparison
+   result because spectral power was calculated in single precision.
+   Power is now calculated in double precision, and nonfinite FFT output
+   fails with an explanatory message. Added independent extreme-level and
+   FFT-overflow fixtures; the former failed before the fix and both pass now.
+   Sources: ResponseComparison.cpp.
+
+The tray settings also identify disconnected outputs as skipped and offer
+tooltips for output names that do not fit the row.
+
+Verification
+------------
+Release configure/build completed in build/review.
+ctest --test-dir build/review -C Release --output-on-failure:
+  Soundee.Core      passed
+  Soundee.UI        passed
+  Soundee.SystemEq  passed
+  Soundee.Desktop   passed
+
+Additional checks cover all 13 simulated Windows switch failure points,
+restoration readback, untouched endpoints, independent per-profile volumes,
+typed text edits, restart persistence, failed saves, backup import membership,
+and an EQ failure after a successful output change. Native policy creation and
+Windows volume reads passed. The tray settings preview was visually inspected.
+git diff --check passed.
+
+Installed APO verification ran against the public stereo calibration fixture
+in an isolated process, with no audible playback:
+  Maximum error versus native reference: 0.000005764 dB
+  Maximum deviation versus ideal curve:  0.049446458 dB
+  Live EQ configuration hashes preserved: yes
+
+Local evidence
+--------------
+build/review/qa/result.json
+build/review/qa/ui-result.json
+build/review/qa/system-eq-result.json
+build/review/qa/output-switch-result.json
+build/review/qa/review-regressions/tray-profiles/result.json
+build/review/qa/review-regressions/tray-profiles/tray-settings.png
+build/review/qa-desktop/desktop-result.json
+build/review/qa-backend/backend-result.json
+
+Limits
+------
+No additional blocker was found in the reviewed paths. Automated checks do not
+prove behavior on every audio driver, exclusive/ASIO application, disconnected
+device combination, display layout, or sustained listening session. This review
+did not change the user's live output, volumes, settings, or active EQ. The
+running app was left open; fixes are in the separately built executable at
+build/review/Soundee_artefacts/Release/Soundee.exe. No installer or release was
+published and no version was incremented.

@@ -3,6 +3,7 @@
 #include <complex>
 #include <cmath>
 #include <stdexcept>
+#include <limits>
 namespace soundee {
 juce::Result ComparisonReport::writeCsv(const juce::File& file) const {
     juce::String text = "# Soundee minus reference; global level offset " + juce::String(levelOffset, 6) + " dB removed equally from L/R\nfrequency_hz,left_difference_db,right_difference_db\n";
@@ -34,7 +35,11 @@ juce::Result spectrum(const juce::File& file, Spectrum& result) {
                 input[i] = static_cast<float>(sample * window);
             }
             fft.perform(input.data(), output.data(), false);
-            for (int k = 0; k <= size / 2; ++k) result.power[c][k] += std::norm(output[k]);
+            for (int k = 0; k <= size / 2; ++k) {
+                const double power = std::norm(std::complex<double>(output[k]));
+                if (!std::isfinite(power)) return juce::Result::fail("A recording's levels overflow the analysis. Export it at a lower level and retry.");
+                result.power[c][k] += power;
+            }
         }
         ++result.windows;
     }
@@ -139,11 +144,22 @@ juce::var ResponseComparison::runChecks(const juce::File& folder) {
     if (std::abs((centre.left - low.left) - 6) > .25 || std::abs((centre.right - centre.left) - 2) > .02)
         throw std::runtime_error("Comparison missed a known EQ response or stereo imbalance");
     if (bell.writeCsv(folder.getChildFile("comparison-known-response.csv")).failed()) throw std::runtime_error("Known comparison CSV export failed");
+    juce::AudioBuffer<float> extreme(source); extreme.applyGain(1e20f);
+    const auto extremeFile = folder.getChildFile("comparison-extreme-finite.wav"); writeFixture(extremeFile, extreme);
+    ComparisonReport extremeReport;
+    if (analyze(extremeFile, extremeFile, extremeReport).failed() || !std::isfinite(extremeReport.rmsDifference)
+        || extremeReport.maximumDifference > 1e-8) throw std::runtime_error("Finite high-level recordings produced an invalid comparison");
+    juce::AudioBuffer<float> overflow(2, size * 8);
+    for (int c = 0; c < 2; ++c) for (int i = 0; i < overflow.getNumSamples(); ++i)
+        overflow.setSample(c, i, (i % 2 ? -1.f : 1.f) * std::numeric_limits<float>::max());
+    const auto overflowFile = folder.getChildFile("comparison-fft-overflow.wav"); writeFixture(overflowFile, overflow);
+    if (analyze(overflowFile, overflowFile, extremeReport).wasOk()) throw std::runtime_error("FFT overflow was reported as a valid recording comparison");
     ComparisonReport preserved = report;
     if (analyze(folder.getChildFile("missing.wav"), reference, report).wasOk() || report.points.size() != preserved.points.size())
         throw std::runtime_error("Failed comparison replaced the previous result");
     return fields({{"passed", true}, {"frequency_bands", static_cast<int>(report.points.size())}, {"identical_recordings_flat", true},
-        {"global_gain_removed", true}, {"known_bell_detected", true}, {"stereo_balance_preserved", true}, {"no_playback_stream", true}});
+        {"global_gain_removed", true}, {"known_bell_detected", true}, {"stereo_balance_preserved", true}, {"no_playback_stream", true},
+        {"extreme_finite_levels_supported", true}, {"fft_overflow_rejected", true}});
 }
 struct ComparisonPanel::Job : juce::Thread {
     Job(juce::File a, juce::File b) : Thread("Soundee recording comparison"), reference(a), soundee(b) { startThread(); }

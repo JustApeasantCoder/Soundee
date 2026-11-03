@@ -5,6 +5,7 @@
 
 namespace soundee {
 void MainComponent::runReviewRegressionChecks(const juce::File& folder) {
+    runTrayProfileChecks(folder.getChildFile("tray-profiles"));
     auto require = [](bool condition, const char* reason) { if (!condition) throw std::runtime_error(reason); };
     require(noDevice, "Review regressions require isolated headless components");
     folder.createDirectory();

@@ -32,7 +32,7 @@ endif()
 target_sources(Soundee PRIVATE src/Main.cpp src/Profile.cpp src/Filters.cpp
     src/Diagnostics.cpp src/MainComponent.cpp src/SystemEq.cpp src/ParametricEq.cpp
     src/ListeningProfiles.cpp src/AudioMeter.cpp src/MeterPanel.cpp src/ProfileControls.cpp src/MainView.cpp src/FeatureChecks.cpp
-    src/NativeBridge.cpp src/DesktopIntegration.cpp src/ProfileArchive.cpp src/ResponseComparison.cpp src/EqWorkflow.cpp src/AdvancedChecks.cpp src/ReviewRegressionChecks.cpp)
+    src/NativeBridge.cpp src/DesktopIntegration.cpp src/OutputSwitch.cpp src/TrayProfiles.cpp src/ProfileArchive.cpp src/ResponseComparison.cpp src/EqWorkflow.cpp src/AdvancedChecks.cpp src/ReviewRegressionChecks.cpp)
 target_compile_definitions(Soundee PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
     JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:Soundee,JUCE_PRODUCT_NAME>"
     JUCE_APPLICATION_VERSION_STRING="${PROJECT_VERSION}"

@@ -308,7 +308,11 @@ private:
         void mouseDown(const juce::MouseEvent& event) override {
             // Windows tray mouse-up events have already lost their button flags.
             if (event.mods.isPopupMenu()) showMenu();
-            else if (event.mods.isLeftButtonDown()) app.showWindow();
+            else if (event.mods.isLeftButtonDown() && app.window) {
+                auto* component = static_cast<MainComponent*>(app.window->getContentComponent());
+                if (component->traySwitchEnabled()) component->cycleTrayProfile(); else app.showWindow();
+                setIconTooltip(component->trayDescription());
+            }
         }
         void showProfileNotification(const juce::String& profileName, const juce::String& outputName) {
             showInfoBubble("Soundee profile changed", profileName.substring(0, 150)
@@ -317,14 +321,40 @@ private:
                 "desktop.profile.notification", "Automatic profile change notification requested");
         }
     private:
+        juce::Rectangle<int> menuAnchor() const {
+#if JUCE_WINDOWS
+            const auto toScreenArea = [](juce::Rectangle<int> physicalArea) {
+                const auto& desktop = juce::Desktop::getInstance();
+                return (desktop.getDisplays().physicalToLogical(physicalArea).toFloat()
+                    / desktop.getGlobalScaleFactor()).toNearestInt();
+            };
+            // Tray callbacks have no usable MouseEvent coordinates. Ask Explorer
+            // for the icon itself, including when it is in the overflow panel.
+            if (const auto* icon = static_cast<const NOTIFYICONDATAW*>(getNativeHandle())) {
+                NOTIFYICONIDENTIFIER identifier {};
+                identifier.cbSize = sizeof(identifier); identifier.hWnd = icon->hWnd; identifier.uID = icon->uID;
+                RECT bounds {};
+                if (SUCCEEDED(Shell_NotifyIconGetRect(&identifier, &bounds)) && bounds.right > bounds.left && bounds.bottom > bounds.top)
+                    return toScreenArea(juce::Rectangle<int>::leftTopRightBottom(bounds.left, bounds.top, bounds.right, bounds.bottom));
+            }
+            // Explorer can briefly be unavailable while restarting. Use the
+            // native cursor position as a fallback in the same coordinate space.
+            POINT cursor {};
+            if (GetPhysicalCursorPos(&cursor)) return toScreenArea({cursor.x, cursor.y, 1, 1});
+#endif
+            return {juce::Desktop::getMousePosition(), {1, 1}};
+        }
         void showMenu() {
             juce::PopupMenu menu; menu.addItem(1, "Open Soundee"); menu.addItem(2, "Toggle EQ bypass");
+            menu.addItem(5, "Tray profile switching...");
             menu.addItem(3, "Start with Windows", true, StartupRegistration::enabled()); menu.addSeparator(); menu.addItem(4, "Exit Soundee");
             auto safe = juce::Component::SafePointer<Tray>(this);
-            menu.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea({juce::Desktop::getMousePosition(), {1, 1}}), [safe](int item) {
+            menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withTargetScreenArea(menuAnchor())
+                .withPreferredPopupDirection(juce::PopupMenu::Options::PopupDirection::upwards), [safe](int item) {
                 if (!safe) return; auto& app = safe->app;
                 if (item == 1) app.showWindow();
                 if (item == 2 && app.window) static_cast<MainComponent*>(app.window->getContentComponent())->toggleBypass();
+                if (item == 5 && app.window) { app.showWindow(); static_cast<MainComponent*>(app.window->getContentComponent())->showTraySettings(); }
                 if (item == 3) {
                     const auto result = StartupRegistration::setEnabled(!StartupRegistration::enabled());
                     if (result.failed()) juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "Soundee", result.getErrorMessage());
@@ -366,6 +396,31 @@ private:
             click(WM_RBUTTONDOWN); click(WM_RBUTTONUP);
             require(juce::Component::getCurrentlyModalComponent() && !window->isVisible(), "Tray right-click did not open its menu without reopening the window");
             report.getDynamicObject()->setProperty("native_tray_right_click_menu", true);
+            NOTIFYICONIDENTIFIER identifier {};
+            identifier.cbSize = sizeof(identifier); identifier.hWnd = icon->hWnd; identifier.uID = icon->uID;
+            RECT nativeIconBounds {};
+            require(SUCCEEDED(Shell_NotifyIconGetRect(&identifier, &nativeIconBounds)), "Could not locate the native tray icon");
+            const auto& desktop = juce::Desktop::getInstance();
+            const auto iconBounds = (desktop.getDisplays().physicalToLogical(juce::Rectangle<int>::leftTopRightBottom(
+                nativeIconBounds.left, nativeIconBounds.top, nativeIconBounds.right, nativeIconBounds.bottom)).toFloat()
+                / desktop.getGlobalScaleFactor()).toNearestInt();
+            const auto menuBounds = juce::Component::getCurrentlyModalComponent()->getScreenBounds();
+            report.getDynamicObject()->setProperty("tray_icon_bounds", iconBounds.toString());
+            report.getDynamicObject()->setProperty("tray_menu_bounds", menuBounds.toString());
+            require(menuBounds.getX() < iconBounds.getRight() && menuBounds.getRight() > iconBounds.getX(),
+                "Tray menu is not horizontally aligned with its icon");
+            const auto* display = desktop.getDisplays().getDisplayForRect(iconBounds);
+            require(display != nullptr, "Tray icon display missing");
+            const auto workArea = (display->userArea.toFloat() / desktop.getGlobalScaleFactor()).toNearestInt();
+            require(workArea.contains(menuBounds), "Tray menu extends outside the display work area");
+            if (iconBounds.getY() - workArea.getY() > menuBounds.getHeight() + 30) {
+                require(menuBounds.getBottom() <= iconBounds.getY() && iconBounds.getY() - menuBounds.getBottom() < 32,
+                    "Tray menu is not immediately above its icon");
+            } else {
+                require(std::abs(menuBounds.getY() - iconBounds.getBottom()) < 32,
+                    "Tray menu is not adjacent to its icon");
+            }
+            report.getDynamicObject()->setProperty("tray_menu_anchored_to_icon", true);
             juce::PopupMenu::dismissAllActiveMenus();
             component->setCloseToTray(false); showWindow(); minimise();
             require(window->isVisible() && window->isMinimised(), "Tray option off did not preserve taskbar minimization");

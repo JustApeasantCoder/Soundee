@@ -68,13 +68,25 @@ int ListeningProfiles::select(int index) {
     auto& item = presets[static_cast<size_t>(index)]; selectedId = item.id;
     item.lastSelected = juce::Time::currentTimeMillis(); return index;
 }
+int ListeningProfiles::nextTrayPreset(const juce::StringArray& connectedGuids) const {
+    int current = -1;
+    for (int i = 0; i < static_cast<int>(presets.size()); ++i) if (presets[static_cast<size_t>(i)].id == selectedId) current = i;
+    for (int step = 1; step <= static_cast<int>(presets.size()); ++step) {
+        const int index = (current + step) % static_cast<int>(presets.size());
+        const auto& preset = presets[static_cast<size_t>(index)];
+        if (index != current && preset.trayCycle && preset.outputGuid.isNotEmpty() && connectedGuids.contains(preset.outputGuid, true)) return index;
+    }
+    return -1;
+}
 juce::String ListeningProfiles::serialize() const {
     juce::Array<juce::var> items;
     for (const auto& item : presets) items.add(fields({{"id", item.id}, {"name", item.name}, {"calibration_path", item.calibrationPath},
         {"output_guid", item.outputGuid}, {"output_name", item.outputName}, {"last_selected", item.lastSelected},
+        {"tray_cycle", item.trayCycle}, {"tray_active_volume", item.trayActiveVolume}, {"tray_inactive_volume", item.trayInactiveVolume},
         {"settings", settingsToJson(item.settings)}, {"snapshot_a", item.snapshotA ? settingsToJson(*item.snapshotA) : juce::var()},
         {"snapshot_b", item.snapshotB ? settingsToJson(*item.snapshotB) : juce::var()}, {"active_snapshot", item.activeSnapshot}}));
-    return juce::JSON::toString(fields({{"version", 1}, {"selected_id", selectedId}, {"follow_windows", followWindows}, {"presets", items}}));
+    return juce::JSON::toString(fields({{"version", 1}, {"selected_id", selectedId}, {"follow_windows", followWindows},
+        {"tray_switch_enabled", traySwitchEnabled}, {"presets", items}}));
 }
 juce::Result ListeningProfiles::restore(const juce::String& text) {
     juce::var root; const auto parsed = juce::JSON::parse(text, root);
@@ -82,6 +94,10 @@ juce::Result ListeningProfiles::restore(const juce::String& text) {
         || !root["presets"].isArray() || !root["selected_id"].isString() || !root["follow_windows"].isBool())
         return juce::Result::fail("Unsupported or damaged profile library. The saved library was preserved.");
     ListeningProfiles restored; restored.selectedId = root["selected_id"].toString(); restored.followWindows = root["follow_windows"];
+    if (root.hasProperty("tray_switch_enabled")) {
+        if (!root["tray_switch_enabled"].isBool()) return juce::Result::fail("Invalid tray switching setting.");
+        restored.traySwitchEnabled = root["tray_switch_enabled"];
+    }
     std::set<juce::String> ids;
     for (const auto& value : *root["presets"].getArray()) {
         if (!value.isObject() || restored.presets.size() >= 128 || !value["id"].isString() || !value["name"].isString()
@@ -90,6 +106,14 @@ juce::Result ListeningProfiles::restore(const juce::String& text) {
         ListeningPreset item; item.id = value["id"].toString(); item.name = value["name"].toString();
         item.calibrationPath = value["calibration_path"].toString(); item.outputGuid = value["output_guid"].toString();
         item.outputName = value["output_name"].toString(); item.lastSelected = static_cast<juce::int64>(value["last_selected"]);
+        if (value.hasProperty("tray_cycle")) {
+            if (!value["tray_cycle"].isBool()) return juce::Result::fail("Invalid tray profile selection.");
+            item.trayCycle = value["tray_cycle"];
+        }
+        for (const auto* key : {"tray_active_volume", "tray_inactive_volume"}) if (value.hasProperty(key)) {
+            if (!value[key].isInt() || !number(value[key], 0, 100)) return juce::Result::fail("Tray volumes must be whole percentages from 0 to 100.");
+            if (juce::String(key) == "tray_active_volume") item.trayActiveVolume = value[key]; else item.trayInactiveVolume = value[key];
+        }
         if (item.id.isEmpty() || item.id.length() > 128 || item.name.trim().isEmpty() || item.name.length() > 256 || !ids.insert(item.id).second
             || (item.calibrationPath.isNotEmpty() && !juce::File::isAbsolutePath(item.calibrationPath))) return juce::Result::fail("Invalid profile identity or path.");
         const auto valid = settingsFromJson(value["settings"], item.settings); if (valid.failed()) return valid;

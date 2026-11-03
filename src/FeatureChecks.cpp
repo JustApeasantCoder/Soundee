@@ -91,25 +91,45 @@ void runFeatureChecks(const Profile& calibration, const juce::File& folder, juce
     speakers.name = "Yamaha HS8"; speakers.outputGuid = "{11111111-2222-3333-4444-555555555555}";
     speakers.calibrationPath = calibration.source.getFullPathName(); speakers.settings = custom; speakers.settings.headroomOffset = 4;
     headphones.name = "Flat response"; headphones.outputGuid = "{66666666-7777-8888-9999-AAAAAAAAAAAA}";
+    speakers.trayCycle = headphones.trayCycle = true; speakers.trayActiveVolume = 24; speakers.trayInactiveVolume = 3;
+    headphones.trayActiveVolume = 42; library.traySwitchEnabled = true;
     library.presets = {speakers, headphones}; library.select(0);
     auto saved = library.serialize(); ListeningProfiles restored;
     ensure(restored.restore(saved).wasOk() && restored.selected()->settings.bands.size() == 4 && restored.selected()->settings.headroomOffset == 4,
         "Listening-profile settings failed to round trip");
     ensure(restored.presets[1].calibrationPath.isEmpty() && restored.presets[1].settings.bands.empty(), "Headphone inherited room calibration or speaker EQ");
+    ensure(restored.traySwitchEnabled && restored.selected()->trayCycle && restored.selected()->trayActiveVolume == 24
+        && restored.selected()->trayInactiveVolume == 3 && restored.presets[1].trayActiveVolume == 42, "Tray preferences did not round trip independently per profile");
     auto legacy = juce::JSON::parse(saved); legacy["presets"][0]["settings"].getDynamicObject()->removeProperty("headroom_offset");
     ListeningProfiles legacyRestore;
     ensure(legacyRestore.restore(juce::JSON::toString(legacy)).wasOk() && legacyRestore.selected()->settings.headroomOffset == 0,
         "Older listening profiles did not default to zero offset");
+    legacy.getDynamicObject()->removeProperty("tray_switch_enabled");
+    for (auto& item : *legacy["presets"].getArray()) for (auto key : {"tray_cycle", "tray_active_volume", "tray_inactive_volume"}) item.getDynamicObject()->removeProperty(key);
+    ensure(legacyRestore.restore(juce::JSON::toString(legacy)).wasOk() && !legacyRestore.traySwitchEnabled
+        && !legacyRestore.selected()->trayCycle && legacyRestore.selected()->trayActiveVolume == 30
+        && legacyRestore.selected()->trayInactiveVolume == 0, "Older libraries unexpectedly enabled tray switching or lost default volumes");
+    const juce::StringArray both {speakers.outputGuid.toLowerCase(), headphones.outputGuid};
+    ensure(restored.nextTrayPreset(both) == 1 && restored.nextTrayPreset({speakers.outputGuid}) == -1,
+        "Tray cycle did not skip disconnected outputs or selected the current profile again");
     restored.select(restored.forOutput(headphones.outputGuid.toLowerCase()));
     ensure(restored.selected()->id == headphones.id, "Endpoint lookup did not switch to headphones");
+    ensure(restored.nextTrayPreset(both) == 0, "Tray cycle did not wrap to the first chosen profile");
+    restored.presets[0].trayCycle = false;
+    ensure(restored.nextTrayPreset(both) == -1, "Tray cycle included an unchecked profile");
     const auto previous = restored.serialize();
     ensure(restored.restore("{}").failed() && restored.serialize() == previous, "Damaged library erased existing profiles");
+    for (const auto& bad : {juce::var(-1), juce::var(101), juce::var(30.5), juce::var("30"), juce::var(true)}) {
+        auto invalid = juce::JSON::parse(saved); invalid["presets"][0].getDynamicObject()->setProperty("tray_active_volume", bad);
+        ensure(restored.restore(juce::JSON::toString(invalid)).failed() && restored.serialize() == previous, "Invalid tray volume changed existing profiles");
+    }
     auto badOffset = juce::JSON::parse(saved); badOffset["presets"][0]["settings"].getDynamicObject()->setProperty("headroom_offset", 25);
     ensure(restored.restore(juce::JSON::toString(badOffset)).failed() && restored.serialize() == previous, "Invalid offset erased existing profiles");
     auto damaged = juce::JSON::parse(saved); damaged["presets"][0]["settings"]["bands"][0].getDynamicObject()->setProperty("q", -1);
     ensure(restored.restore(juce::JSON::toString(damaged)).failed() && restored.serialize() == previous, "Invalid EQ band erased existing profiles");
     folder.getChildFile("profile-library-fixture.json").replaceWithText(saved);
     passed.add("Per-device profile persistence, flat headphones and damaged-library preservation");
+    passed.add("Per-profile tray volumes, backwards-compatible defaults, chosen-profile cycling and disconnected-device skipping");
 
     StereoLevels levels; juce::AudioBuffer<float> samples(2, 2);
     samples.setSample(0, 0, 0.5f); samples.setSample(0, 1, -0.5f);
