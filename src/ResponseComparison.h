@@ -1,5 +1,6 @@
 #pragma once
 #include "Profile.h"
+#include <functional>
 namespace soundee {
 struct ComparisonPoint { double frequency = 0, left = 0, right = 0; };
 struct ComparisonReport {
@@ -10,7 +11,8 @@ struct ComparisonReport {
 };
 class ResponseComparison {
 public:
-    static juce::Result analyze(const juce::File& reference, const juce::File& soundee, ComparisonReport&);
+    static juce::Result analyze(const juce::File& reference, const juce::File& soundee, ComparisonReport&,
+        const std::function<bool()>& cancelled = {});
     static juce::Result createTestSignal(const juce::File&, double rate = 48000);
     static juce::var runChecks(const juce::File& folder);
 };

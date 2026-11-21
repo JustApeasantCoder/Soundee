@@ -13,9 +13,17 @@ juce::Result NativeBridge::deploy(const juce::File& managed, juce::File& install
         || !temporary.overwriteTargetFileWithTemporary()) return juce::Result::fail("Unable to install Soundee's DSP module; the existing correction was preserved.");
     return juce::Result::ok();
 }
+void NativeBridge::removeUnusedModules(const juce::File& managed, const juce::File& current) {
+    // Each upgrade deploys a new hash-named module. Remove older ones; a module
+    // still loaded by the Windows audio engine is locked and is skipped until a
+    // later update.
+    juce::Array<juce::File> modules; managed.findChildFiles(modules, juce::File::findFiles, false, "SoundeeDSP-*.dll");
+    for (const auto& module : modules) if (module != current) module.deleteFile();
+}
 uint64_t NativeBridge::tokenFor(const juce::String& text) { return static_cast<uint64_t>(juce::SHA256(text.toRawUTF8(), text.getNumBytesAsUTF8()).toHexString().substring(0, 16).getHexValue64()); }
 juce::File NativeBridge::telemetryFile(const juce::File& directory, const juce::String& guid) {
-    return directory.getChildFile("Soundee/telemetry-" + guid.retainCharacters("0123456789abcdefABCDEF-").toLowerCase() + ".bin");
+    return directory.getChildFile("Soundee/telemetry-v" + juce::String(static_cast<int>(telemetryVersion)) + "-"
+        + guid.retainCharacters("0123456789abcdefABCDEF-").toLowerCase() + ".bin");
 }
 juce::String NativeBridge::filterLine(const juce::File& plugin, const juce::File& telemetry, uint64_t token, const Settings& s, bool bypass) {
     const auto path = telemetry == juce::File() ? juce::String() : SystemEq::nativePath(telemetry);

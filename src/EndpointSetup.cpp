@@ -37,7 +37,11 @@ int wmain(int argc, wchar_t** argv) {
                     throw;
                 }
                 DeviceAPOInfo verified;
-                result = verified.load(guidText) && verified.isInstalled() ? 10 : 7;
+                if (verified.load(guidText) && verified.isInstalled()) result = 10;
+                else {
+                    // Do not report failure while leaving the endpoint modified.
+                    try { info.uninstall(); result = 7; } catch (...) { result = 9; }
+                }
             }
         }
     } catch (const RegistryException&) { result = 7; }

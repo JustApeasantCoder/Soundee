@@ -28,7 +28,9 @@ class SystemEq {
 public:
     static juce::File installDirectory();
     static juce::File configDirectory();
-    static std::vector<OutputEndpoint> outputs();
+    // `enumerated` is false when Windows could not list outputs (for example
+    // while the audio service restarts); the empty list then means "unknown".
+    static std::vector<OutputEndpoint> outputs(bool* enumerated = nullptr);
     static bool validGuid(const juce::String&);
     static juce::String stageName(ApoStage);
     static juce::String nativePath(const juce::File&);

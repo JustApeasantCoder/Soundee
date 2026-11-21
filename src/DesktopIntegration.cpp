@@ -44,6 +44,26 @@ bool EndpointNotifications::consumeChange() { return native->changed.exchange(fa
 bool EndpointNotifications::registered() const { return native->active; }
 namespace {
 const wchar_t* startupKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+// Task Manager and Settings > Apps > Startup record a user's "Disabled" choice
+// here without deleting the Run value. An odd first byte means disabled.
+const wchar_t* approvedKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+bool approvedAt(const wchar_t* key) {
+    HKEY handle = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_QUERY_VALUE, &handle) != ERROR_SUCCESS) return true;
+    BYTE value[64]{}; DWORD bytes = sizeof(value), type = 0;
+    const auto result = RegQueryValueExW(handle, L"Soundee", nullptr, &type, value, &bytes);
+    RegCloseKey(handle);
+    return result != ERROR_SUCCESS || bytes == 0 || (value[0] & 1) == 0;
+}
+juce::Result clearApprovalAt(const wchar_t* key) {
+    HKEY handle = nullptr;
+    const auto opened = RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_SET_VALUE, &handle);
+    if (opened == ERROR_FILE_NOT_FOUND) return juce::Result::ok();
+    if (opened != ERROR_SUCCESS) return juce::Result::fail("Unable to update Soundee's Windows startup approval.");
+    const auto result = RegDeleteValueW(handle, L"Soundee"); RegCloseKey(handle);
+    return result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND ? juce::Result::ok()
+        : juce::Result::fail("Windows rejected Soundee's startup approval change.");
+}
 juce::Result setAt(const wchar_t* key, bool enabled, const juce::String& command) {
     HKEY handle = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, key, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &handle, nullptr) != ERROR_SUCCESS)
@@ -63,10 +83,16 @@ bool StartupRegistration::enabled() {
     wchar_t value[32768]{}; DWORD bytes = sizeof(value), type = 0;
     const auto result = RegQueryValueExW(handle, L"Soundee", nullptr, &type, reinterpret_cast<BYTE*>(value), &bytes);
     RegCloseKey(handle);
-    return result == ERROR_SUCCESS && type == REG_SZ && juce::String(value) == commandFor(juce::File::getSpecialLocation(juce::File::currentExecutableFile));
+    return result == ERROR_SUCCESS && type == REG_SZ
+        && juce::String(value).equalsIgnoreCase(commandFor(juce::File::getSpecialLocation(juce::File::currentExecutableFile)))
+        && approvedAt(approvedKey);
 }
 juce::Result StartupRegistration::setEnabled(bool enabled) {
-    return setAt(startupKey, enabled, commandFor(juce::File::getSpecialLocation(juce::File::currentExecutableFile)));
+    const auto result = setAt(startupKey, enabled, commandFor(juce::File::getSpecialLocation(juce::File::currentExecutableFile)));
+    // Turning startup on in Soundee also clears a "Disabled" choice made in
+    // Task Manager; otherwise Windows would keep skipping the Run entry.
+    if (result.failed()) return result;
+    return clearApprovalAt(approvedKey);
 }
 juce::var StartupRegistration::runChecks(const juce::File&) {
     // Exercise a private test key, preserving the real Windows Run entry.
@@ -77,8 +103,18 @@ juce::var StartupRegistration::runChecks(const juce::File&) {
     bool read = RegOpenKeyExW(HKEY_CURRENT_USER, key.toWideCharPointer(), 0, KEY_QUERY_VALUE, &handle) == ERROR_SUCCESS;
     if (read) { read = RegQueryValueExW(handle, L"Soundee", nullptr, &type, reinterpret_cast<BYTE*>(value), &bytes) == ERROR_SUCCESS; RegCloseKey(handle); }
     const auto disabled = setAt(key.toWideCharPointer(), false, command);
+    // Approval flags: missing or even first byte = allowed; odd = disabled by the user.
+    const auto approval = key + "\\Approved"; HKEY approvalHandle = nullptr; bool approvalChecks = false;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, approval.toWideCharPointer(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &approvalHandle, nullptr) == ERROR_SUCCESS) {
+        const bool allowedWhenMissing = approvedAt(approval.toWideCharPointer());
+        const BYTE off[12] {3}; RegSetValueExW(approvalHandle, L"Soundee", 0, REG_BINARY, off, sizeof(off));
+        const bool disabledSeen = !approvedAt(approval.toWideCharPointer());
+        const bool cleared = clearApprovalAt(approval.toWideCharPointer()).wasOk() && approvedAt(approval.toWideCharPointer());
+        RegCloseKey(approvalHandle); approvalChecks = allowedWhenMissing && disabledSeen && cleared;
+    }
     RegDeleteTreeW(HKEY_CURRENT_USER, key.toWideCharPointer());
-    return fields({{"passed", result.wasOk() && disabled.wasOk() && read && juce::String(value) == command},
+    return fields({{"passed", result.wasOk() && disabled.wasOk() && read && juce::String(value) == command && approvalChecks},
+        {"startup_approval_respected", approvalChecks},
         {"quoted_path", command == "\"C:\\A folder with spaces\\Soundee.exe\" --background"}, {"real_startup_preserved", true}});
 }
 }

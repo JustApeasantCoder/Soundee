@@ -93,15 +93,18 @@ struct WindowsBackend final : Backend {
     }
 };
 juce::Result activateWith(Backend& backend, const juce::String& target, int inactive, int active) {
-    if (target.isEmpty() || inactive < 0 || inactive > 100 || active < 0 || active > 100)
+    if (target.isEmpty() || inactive < OutputSwitch::keepVolume || inactive > 100 || active < 0 || active > 100)
         return juce::Result::fail("Select a linked output and volumes between 0% and 100%.");
     std::array<juce::String, 3> defaults;
     for (int role = 0; role < 3; ++role) { const auto result = backend.defaultOutput(role, defaults[role]); if (result.failed()) return result; }
     const auto previous = defaults[eMultimedia];
+    // Keep a separately chosen communications device (e.g. a call headset);
+    // only move that role when it was following the main output.
+    std::array<bool, 3> switchRole {true, true, defaults[eCommunications].equalsIgnoreCase(previous)};
     Volume incoming, outgoing;
     auto result = backend.readVolume(target, incoming); if (result.failed()) return result;
-    const bool different = !target.equalsIgnoreCase(previous);
-    if (different) { result = backend.readVolume(previous, outgoing); if (result.failed()) return result; }
+    const bool different = !target.equalsIgnoreCase(previous), changeOutgoing = different && inactive != OutputSwitch::keepVolume;
+    if (changeOutgoing) { result = backend.readVolume(previous, outgoing); if (result.failed()) return result; }
     bool incomingTouched = false, outgoingTouched = false;
     std::array<bool, 3> defaultsTouched {};
     const auto rollback = [&](const juce::Result& failure) {
@@ -124,11 +127,11 @@ juce::Result activateWith(Backend& backend, const juce::String& target, int inac
     };
     // Set the destination volume before routing audio to it, so an old, louder
     // saved Windows volume cannot briefly play when the default changes.
-    if (different) { outgoingTouched = true; result = backend.writeVolume(previous, {inactive / 100.f, inactive == 0}); if (result.failed()) return rollback(result); }
+    if (changeOutgoing) { outgoingTouched = true; result = backend.writeVolume(previous, {inactive / 100.f, inactive == 0}); if (result.failed()) return rollback(result); }
     incomingTouched = true;
     result = backend.writeVolume(target, {active / 100.f, active == 0}); if (result.failed()) return rollback(result);
-    for (int role = 0; role < 3; ++role) { defaultsTouched[role] = true; result = backend.setDefault(target, role); if (result.failed()) return rollback(result); }
-    for (int role = 0; role < 3; ++role) {
+    for (int role = 0; role < 3; ++role) if (switchRole[role]) { defaultsTouched[role] = true; result = backend.setDefault(target, role); if (result.failed()) return rollback(result); }
+    for (int role = 0; role < 3; ++role) if (switchRole[role]) {
         juce::String actual; result = backend.defaultOutput(role, actual);
         if (result.failed()) return rollback(result);
         if (!actual.equalsIgnoreCase(target)) return rollback(juce::Result::fail("Windows did not retain the requested default output."));
@@ -158,7 +161,7 @@ juce::var OutputSwitch::runChecks() {
     const auto require = [](bool value, const char* reason) { if (!value) throw std::runtime_error(reason); };
     Simulated normal;
     require(activateWith(normal, "headphones", 0, 30).wasOk(), "Output switch failed");
-    require(normal.defaults == std::array<juce::String, 3>{"headphones", "headphones", "headphones"}
+    require(normal.defaults == std::array<juce::String, 3>{"headphones", "headphones", "calls"}
         && normal.volumes["speakers"].level == 0 && normal.volumes["speakers"].muted
         && normal.volumes["headphones"].level == .3f && !normal.volumes["headphones"].muted, "Output switch lost volumes, unmute or a default role");
     const auto operations = normal.operation;
@@ -173,7 +176,12 @@ juce::var OutputSwitch::runChecks() {
         && custom.volumes["speakers"].level == .12f && custom.volumes["headphones"].level == .47f, "Custom volumes ignored");
     Simulated same; require(activateWith(same, "speakers", 0, 22).wasOk() && same.volumes["speakers"].level == .22f, "Profiles sharing an output muted the active device");
     Simulated missing; require(activateWith(missing, "missing", 0, 30).failed() && missing.volumes.size() == 3, "Disconnected output was accepted");
-    Simulated invalid; require(activateWith(invalid, "headphones", -1, 30).failed() && invalid.operation == 0, "Invalid volume changed Windows state");
+    Simulated invalid; require(activateWith(invalid, "headphones", -2, 30).failed() && invalid.operation == 0, "Invalid volume changed Windows state");
+    Simulated keep; require(activateWith(keep, "headphones", OutputSwitch::keepVolume, 30).wasOk() && !keep.writes.contains("speakers")
+        && keep.volumes["speakers"].level == .7f && !keep.volumes["speakers"].muted, "An output without a profile had its volume changed");
+    Simulated following; following.defaults = {"speakers", "speakers", "speakers"};
+    require(activateWith(following, "headphones", 0, 30).wasOk() && following.defaults[eCommunications] == "headphones",
+        "Communications role did not follow the main output");
     Simulated ignored; ignored.ignoreDefault = true;
     require(activateWith(ignored, "headphones", 0, 30).failed() && ignored.volumes["speakers"].level == .7f
         && ignored.volumes["headphones"].muted, "Unconfirmed Windows default did not restore volumes");

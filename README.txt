@@ -39,8 +39,9 @@ Package and Installer automatically increment the patch version. Use
 -NoVersionBump to reproduce a version. Installer requires Inno Setup 6.6 or later.
 The installer supports Windows 10/11 x64, installs for the current Windows user,
 and creates Start menu shortcuts and an optional desktop shortcut. Equalizer APO
-is configured separately through Soundee's Audio backend setup. Disable Soundee's
-system EQ before uninstalling; profiles and APO configuration are preserved.
+is configured separately through Soundee's Audio backend setup. Uninstalling
+removes Soundee's include from Equalizer APO's config.txt; profiles, backups and
+other APO configuration are preserved.
 Release artifacts are published at https://github.com/JustApeasantCoder/Soundee/releases.
 Personal profiles are excluded from Git and portable packages.
 Required tests use committed synthetic profiles and run without personal files.

@@ -21,13 +21,16 @@ void MainComponent::applySettings(const Settings& s) {
     refreshBandControls(); dirty = true; rebuildAt = 0; rebuild();
 }
 void MainComponent::undoEq(bool redo) {
-    if (dirty) { gestureInProgress = false; rebuild(); }
+    // Undo/redo while a drag is held would restore a state that the drag then
+    // keeps editing, splitting the gesture across history entries.
+    if (gestureInProgress || draggedBand >= 0 || controlsLockedForSwitch) return;
+    if (dirty) rebuild();
     auto& history = histories[library.selectedId];
     const auto* saved = redo ? history.redo() : history.undo(); if (!saved) return;
     const auto snapshot = *saved;
     juce::ScopedValueSetter<bool> restoring(historyRestoring, true); applySettings(snapshot);
     if (auto* p = library.selected()) p->activeSnapshot = -1;
-    saveSettings(); status = redo ? "EQ change redone" : "EQ change undone";
+    if (saveSettings().wasOk()) status = redo ? "EQ change redone" : "EQ change undone";
     logs.event("eq", redo ? "eq.redone" : "eq.undone", "[EQ] Edit history restored", "success", fields({{"profile_id", library.selectedId}}));
 }
 bool MainComponent::keyPressed(const juce::KeyPress& key) {
@@ -39,7 +42,7 @@ bool MainComponent::keyPressed(const juce::KeyPress& key) {
 void MainComponent::storeSnapshot(int slot) {
     if (auto* p = library.selected()) {
         if (slot == 0) p->snapshotA = settings(); else p->snapshotB = settings();
-        p->activeSnapshot = slot; saveSettings(); status = slot == 0 ? "Current EQ stored in A" : "Current EQ stored in B";
+        p->activeSnapshot = slot; if (saveSettings().wasOk()) status = slot == 0 ? "Current EQ stored in A" : "Current EQ stored in B";
         logs.event("eq", "eq.snapshot.stored", "[EQ] A/B snapshot stored", "success", fields({{"profile_id", p->id}, {"slot", slot == 0 ? "A" : "B"}}));
     }
 }
@@ -47,8 +50,8 @@ void MainComponent::selectSnapshot(int slot) {
     auto* p = library.selected(); if (!p) return;
     const auto snapshot = slot == 0 ? p->snapshotA : p->snapshotB;
     if (!snapshot) { storeSnapshot(slot); return; }
-    applySettings(*snapshot); p = library.selected(); p->activeSnapshot = slot; saveSettings();
-    status = slot == 0 ? "Snapshot A applied" : "Snapshot B applied";
+    applySettings(*snapshot); p = library.selected(); p->activeSnapshot = slot;
+    if (saveSettings().wasOk()) status = slot == 0 ? "Snapshot A applied" : "Snapshot B applied";
     logs.event("eq", "eq.snapshot.applied", "[EQ] A/B snapshot applied", "success", fields({{"profile_id", p->id}, {"slot", slot == 0 ? "A" : "B"}}));
 }
 void MainComponent::showSnapshotMenu() {
@@ -88,9 +91,13 @@ juce::Result MainComponent::importBackup(const juce::File& file) {
     saveSelectedPreset(); int selected = getNumRows();
     for (auto& p : restored.presets) {
         if (p.id == restored.selectedId) selected = getNumRows();
-        p.id = juce::Uuid().toString(); p.trayCycle = false; library.presets.push_back(std::move(p));
+        // New identity, outside the tray cycle, and never "more recent" than this
+        // PC's own profiles so Follow Windows keeps choosing the user's originals.
+        p.id = juce::Uuid().toString(); p.trayCycle = false; p.lastSelected = 0; library.presets.push_back(std::move(p));
     }
-    selectPreset(selected); status = "Backup imported; existing profiles preserved";
+    selectPreset(selected);
+    if (settingsSaveFailed) return juce::Result::fail("The backup was imported for this session, but Soundee could not save its settings. Imported profiles will be lost when Soundee closes.");
+    status = "Backup imported; existing profiles preserved";
     logs.event("profile", "profile.backup.imported", "[Profile] Portable backup imported", "success", fields({{"profiles", static_cast<int>(restored.presets.size())}}));
     return juce::Result::ok();
 }
@@ -117,6 +124,7 @@ juce::String MainComponent::trayDescription() const {
 void MainComponent::recordDesktopEvent(const juce::String& name, const juce::String& message) { logs.event("desktop", name, "[Desktop] " + message); }
 void MainComponent::setCloseToTray(bool enabled) { closeToTray = enabled; saveSettings(); }
 juce::String MainComponent::processingDescription() const {
+    if (systemSyncFailed && systemEnabled) return "EQ update pending | the last change could not be written to Equalizer APO; retrying";
     if (!systemState.configured) return "System EQ off";
     if (!systemOutput.apoInstalled || systemOutput.effectsDisabled || !systemOutput.supports(systemState.stage)) return "Output needs setup | configuration saved";
     const auto state = systemState.bypassed ? "Bypass processing" : "EQ processing";
@@ -134,7 +142,7 @@ void MainComponent::refreshNativeMeter() {
     }
     if (noDevice) return;
     const auto path = systemState.configured ? NativeBridge::telemetryFile(systemDirectory, systemState.endpointGuid) : juce::File();
-    if (path != telemetryPath) { nativeMeter.close(); telemetryPath = path; nativeClipResetAt = 0; }
+    if (path != telemetryPath) { nativeMeter.close(); telemetryPath = path; nativeClipBaseline = {}; }
     if (path != juce::File() && !nativeMeter.isOpen()) nativeMeter.open(SystemEq::nativePath(path).toWideCharPointer(), false);
     const bool wasConnected = nativeReading.connected; nativeReading = nativeMeter.read(systemState.processingToken);
     if (nativeReading.connected != wasConnected) logs.event("system_eq", nativeReading.connected ? "system_eq.processing.confirmed" : "system_eq.processing.idle",
@@ -143,8 +151,14 @@ void MainComponent::refreshNativeMeter() {
     windowsAudioActive = false;
     if (nativeReading.connected && !meterWindowsMix) {
         StereoReading reading; reading.peak = nativeReading.peak; reading.rms = nativeReading.rms;
-        reading.updatedAt = juce::Time::getMillisecondCounter();
-        for (size_t c = 0; c < 2; ++c) reading.clipped[c] = nativeReading.lastClipAt[c] > nativeClipResetAt;
+        // Age comes from the DSP's last publish, so a stopped stream decays
+        // instead of freezing at its final peak.
+        reading.updatedAt = juce::Time::getMillisecondCounter() - static_cast<juce::uint32>(std::min<uint64_t>(nativeReading.ageMs, 60000));
+        if (reading.updatedAt == 0) reading.updatedAt = 1;
+        for (size_t c = 0; c < 2; ++c) reading.clipped[c] = nativeReading.lastClipAt[c] != 0 && nativeReading.lastClipAt[c] != nativeClipBaseline[c];
+        // Discard Windows-mix peaks gathered meanwhile so a later fallback does
+        // not show the loudest peak since native metering started.
+        if (windowsMeter) windowsMeter->levels.consume();
         meterPanel.reductionDb = nativeReading.reductionDb;
         meterPanel.update(reading, systemState.stage == ApoStage::preMix ? "EQ stream output" : "EQ output", true);
     } else {
@@ -159,7 +173,9 @@ void MainComponent::refreshNativeMeter() {
 }
 MainComponent::VerificationJob::VerificationJob(Profile p, Settings s, OutputEndpoint o, juce::File f, double r)
     : Thread("Soundee offline backend verification"), profile(std::move(p)), controls(std::move(s)), output(std::move(o)), folder(f), sampleRate(r) { startThread(); }
-MainComponent::VerificationJob::~VerificationJob() { signalThreadShouldExit(); if (child.isRunning()) child.kill(); stopThread(5000); }
+// The worker owns `child`; the destructor only asks it to stop. The worker
+// polls for that request and kills the probe itself.
+MainComponent::VerificationJob::~VerificationJob() { signalThreadShouldExit(); stopThread(8000); }
 void MainComponent::VerificationJob::run() {
     auto fail = [&](juce::String message) { result = juce::Result::fail(message); description = "Backend verification: " + message; };
     try {
@@ -176,7 +192,14 @@ void MainComponent::VerificationJob::run() {
         const auto csv = folder.getChildFile("native-response.csv");
         const juce::StringArray args {helper.getFullPathName(), output.id, csv.getFullPathName(), engineFolder.getFullPathName(), juce::String(sampleRate, 0),
             SystemEq::stageName(output.preferredStage()), folder.getChildFile("offline-telemetry.bin").getFullPathName()};
-        if (!child.start(args) || !child.waitForProcessToFinish(30000) || child.getExitCode() != 0) {
+        if (threadShouldExit()) { fail("Verification cancelled."); return; }
+        bool finished = false;
+        if (child.start(args)) {
+            for (int waited = 0; waited < 30000 && !threadShouldExit(); waited += 50)
+                if (child.waitForProcessToFinish(50)) { finished = true; break; }
+        }
+        if (threadShouldExit()) { if (child.isRunning()) child.kill(); fail("Verification cancelled."); return; }
+        if (!finished || child.getExitCode() != 0) {
             if (child.isRunning()) child.kill();
             const auto detail = child.readAllProcessOutput().trim().substring(0, 512);
             fail("Installed Equalizer APO could not process the isolated test." + (detail.isEmpty() ? juce::String() : " " + detail)); return;
@@ -187,7 +210,7 @@ void MainComponent::VerificationJob::run() {
         const double preamp = appliedHeadroomDb(profile, controls, sampleRate);
         for (int i = 1; i < lines.size(); ++i) {
             auto columns = juce::StringArray::fromTokens(lines[i], ",", ""); if (columns.size() != 3) continue;
-            const double f = columns[0].getDoubleValue(); if (f <= 0) continue;
+            const double f = columns[0].getDoubleValue(); if (!std::isfinite(f) || f <= 0) continue;
             for (int c = 0; c < 2; ++c) {
                 const double actual = columns[c+1].getDoubleValue();
                 const double expected = correctionDb(profile, c, f, controls) + customEqDb(coefficients, f, sampleRate) + preamp;
@@ -204,7 +227,7 @@ void MainComponent::VerificationJob::run() {
         if (measured < 20 || maximumError > .03) { fail("Measured response differs from the configured native filters by " + juce::String(maximumError, 3) + " dB."); }
         else description = "Backend verified | native error " + juce::String(maximumError, 3) + " dB | ideal-curve deviation " + juce::String(maximumTargetError, 2) + " dB";
         folder.getChildFile("verification-result.json").replaceWithText(juce::JSON::toString(fields({{"passed", result.wasOk()}, {"maximum_error_db", maximumError},
-            {"maximum_ideal_curve_deviation_db", maximumTargetError}, {"frequencies", measured}, {"native_dsp_confirmed", true}, {"method", "installed APO with isolated process-local configuration"}, {"audible_playback", false}})));
+            {"maximum_ideal_curve_deviation_db", maximumTargetError}, {"frequencies", measured}, {"native_dsp_confirmed", result.wasOk()}, {"method", "installed APO with isolated process-local configuration"}, {"audible_playback", false}})));
     } catch (const std::exception& error) { fail(error.what()); }
 }
 void MainComponent::verifyBackend() {

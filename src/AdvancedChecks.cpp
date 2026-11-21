@@ -42,6 +42,21 @@ void runAdvancedChecks(const Profile& calibration, const juce::File& folder, juc
             ratioError = std::max(ratioError, std::abs(static_cast<double>(output[1] - output[0] * .25f)));
         }
         require(maximum <= std::pow(10., -1. / 20) + .002 && ratioError < 1e-7, "Limiter ceiling or stereo link is incorrect");
+        // A sudden over must ramp the gain in across the lookahead, not step it
+        // in one sample (an audible click). DC makes the applied gain observable.
+        LookaheadLimiter ramp; ramp.prepare(rate, -1);
+        std::vector<float> inputs; double previousGain = 1, largestStep = 0, finalOutput = 0;
+        const int latency = ramp.latency(), length = static_cast<int>(rate * .1);
+        for (int i = 0; i < length; ++i) {
+            const float input = i < length / 2 ? .5f : 2.f; inputs.push_back(input);
+            const auto output = ramp.process(input, input);
+            if (i >= latency) {
+                const double appliedGain = output[0] / inputs[static_cast<size_t>(i - latency)];
+                if (std::abs(output[0]) < std::pow(10., -1. / 20) - 1e-4) { largestStep = std::max(largestStep, std::abs(appliedGain - previousGain)); }
+                previousGain = appliedGain; finalOutput = output[0];
+            }
+        }
+        require(largestStep < .01 && finalOutput <= std::pow(10., -1. / 20) + 1e-6, "Limiter gain reduction steps instead of ramping");
     }
     passed.add("Four-times reconstruction detects inter-sample overs; limiter preserves stereo balance at three sample rates");
 

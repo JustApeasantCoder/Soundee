@@ -37,7 +37,10 @@ public:
     juce::String trayDescription() const;
     void recordDesktopEvent(const juce::String&, const juce::String&);
     bool traySwitchEnabled() const { return library.traySwitchEnabled; }
-    void cycleTrayProfile();
+    juce::Result cycleTrayProfile();
+    void showError(const juce::String&);
+    // Flushes pending EQ edits to settings and the APO configuration.
+    void prepareForShutdown();
     void showTraySettings();
 private:
     void timerCallback() override;
@@ -52,8 +55,7 @@ private:
     juce::String systemEqDescription() const;
     void rebuild();
     Settings settings() const;
-    void showError(const juce::String&);
-    juce::Result saveSettings();
+    juce::Result saveSettings(bool reportErrors = true);
     juce::Rectangle<float> graphBounds() const;
     int getNumRows() override;
     void paintListBoxItem(int, juce::Graphics&, int, int, bool) override;
@@ -72,6 +74,7 @@ private:
     void rebuildProfileList();
     void handleDefaultOutput(const OutputEndpoint&);
     juce::Result syncPresetOutput(bool reportErrors = true);
+    juce::Result syncPresetOutputNow(bool reportErrors);
     juce::Result saveTrayConfiguration(const ListeningProfiles&);
     juce::Result cycleTrayProfileWith(std::vector<OutputEndpoint>,
         const std::function<juce::Result(const juce::String&, int, int)>&,
@@ -81,6 +84,8 @@ private:
     void bandControlsChanged();
     void moveBand(juce::Point<float>);
     void showMenu();
+    void confirmRemoveProfile(const juce::String& id);
+    void removeProfile(const juce::String& id);
     void applySettings(const Settings&);
     void undoEq(bool redo);
     void storeSnapshot(int slot);
@@ -146,10 +151,17 @@ private:
     juce::File calibrationStore, telemetryPath;
     NativeTelemetry nativeMeter;
     NativeReading nativeReading;
-    uint64_t nativeClipResetAt = 0;
+    std::array<uint64_t, 2> nativeClipBaseline{};
     std::unique_ptr<EndpointNotifications> notifications;
     std::map<juce::String, EqHistory> histories;
-    bool gestureInProgress = false, historyRestoring = false, closeToTray = true;
+    bool gestureInProgress = false, historyRestoring = false, closeToTray = true, settingsSaveFailed = false;
+    bool shuttingDown = false, controlsLockedForSwitch = false, systemSyncFailed = false;
+    double systemSyncRetryAt = 0;
+    std::map<int, juce::String> linkedOutputChoices; // combo item id -> output GUID
+    int nextLinkedOutputId = 2;
+    void cancelPendingControlEdits();
+    void showSettingsInControls(const Settings&);
+    bool rejectEditDuringSwitch();
     bool windowsAudioActive = false, meterWindowsMix = false;
     struct VerificationJob : juce::Thread {
         VerificationJob(Profile, Settings, OutputEndpoint, juce::File, double rate);

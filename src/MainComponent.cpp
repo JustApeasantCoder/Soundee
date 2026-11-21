@@ -90,9 +90,11 @@ MainComponent::MainComponent(bool headless, juce::File diagnosticDirectory)
         slider.setTextValueSuffix(suffix);
         label.setText(title, juce::dontSendNotification); label.setColour(juce::Label::textColourId, muted);
         addAndMakeVisible(label);
-        slider.onValueChange = [this] { dirty = true; rebuildAt = juce::Time::getMillisecondCounterHiRes() + 200; repaint(); };
+        slider.onValueChange = [this] { if (rejectEditDuringSwitch()) return; dirty = true; rebuildAt = juce::Time::getMillisecondCounterHiRes() + 200; repaint(); };
         slider.onDragStart = [this] { if (!historyRestoring) histories[library.selectedId].commit(settings()); gestureInProgress = true; };
-        slider.onDragEnd = [this] { gestureInProgress = false; if (dirty) rebuild(); else if (!historyRestoring) histories[library.selectedId].commit(settings()); };
+        slider.onDragEnd = [this] {
+            if (controlsLockedForSwitch) { controlsLockedForSwitch = false; gestureInProgress = false; return; }
+            gestureInProgress = false; if (dirty) rebuild(); else if (!historyRestoring) histories[library.selectedId].commit(settings()); };
     };
     setup(amount, amountLabel, "Correction amount", 0, 100, 1, 100, "%");
     setup(boost, boostLabel, "Maximum boost", 0, 12, 0.5, 6, " dB");
@@ -143,9 +145,17 @@ MainComponent::MainComponent(bool headless, juce::File diagnosticDirectory)
     linkedOutput.onChange = [this] {
         if (updatingControls || !library.selected()) return;
         if (pendingProfileId.isNotEmpty()) pendingActivationCancelled = true;
-        auto* preset = library.selected(); const int index = linkedOutput.getSelectedId() - 2;
-        if (index >= 0 && index < static_cast<int>(availableOutputs.size())) {
-            const auto& output = availableOutputs[static_cast<size_t>(index)]; preset->outputGuid = output.guid; preset->outputName = output.name;
+        auto* preset = library.selected(); const int id = linkedOutput.getSelectedId();
+        // Item ids are never reused across list rebuilds. A choice made in a popup
+        // opened before the device list changed is rejected, not mapped by position.
+        const auto choice = linkedOutputChoices.find(id);
+        if (id != 1 && choice == linkedOutputChoices.end()) {
+            rebuildProfileList(); status = "The playback device list changed. Choose the linked output again."; return;
+        }
+        if (choice != linkedOutputChoices.end() && choice->second.equalsIgnoreCase(preset->outputGuid)) return;
+        if (choice != linkedOutputChoices.end()) {
+            preset->outputGuid = choice->second;
+            for (const auto& output : availableOutputs) if (output.guid.equalsIgnoreCase(choice->second)) preset->outputName = output.name;
         } else { preset->outputGuid.clear(); preset->outputName.clear(); }
         preset->lastSelected = juce::Time::currentTimeMillis(); saveSettings(); rebuildProfileList(); syncPresetOutput();
     };
@@ -153,7 +163,7 @@ MainComponent::MainComponent(bool headless, juce::File diagnosticDirectory)
         library.followWindows = followWindows.getToggleState(); saveSettings();
         if (library.followWindows) for (const auto& output : availableOutputs) if (output.isDefault) { lastDefaultGuid.clear(); handleDefaultOutput(output); break; }
     };
-    meterPanel.onResetClips = [this] { nativeClipResetAt = GetTickCount64(); meterPanel.clearClips(); if (windowsMeter) windowsMeter->levels.resetClips(); };
+    meterPanel.onResetClips = [this] { nativeClipBaseline = nativeReading.lastClipAt; meterPanel.clearClips(); if (windowsMeter) windowsMeter->levels.resetClips(); };
     meterPanel.setTooltip("Four-times oversampled true-peak estimate in dBTP. EQ output is measured inside Soundee's DSP module; Windows mix is the fallback. CLIP lights latch at 0 dBTP. Click to reset.");
     linkedOutput.setTooltip("Link this preset to a Windows playback device. Soundee will select it when that device becomes the Windows default output.");
     bandFrequency.setTooltip("Drag a numbered point in the graph or type a frequency here. Double-click to reset to 1000 Hz.");
@@ -191,8 +201,11 @@ MainComponent::MainComponent(bool headless, juce::File diagnosticDirectory)
         if (!noDevice && !systemState.configured) {
             bypassButton.setToggleState(false, juce::dontSendNotification); showSystemEq(); return;
         }
-        if (systemState.configured) updateSystemEq();
-        logs.event("dsp", "dsp.bypass.changed", "[EQ] Bypass changed", "success", fields({{"bypassed", bypassButton.getToggleState()}})); repaint();
+        const auto result = systemState.configured ? updateSystemEq() : juce::Result::ok();
+        // Keep the button truthful: if APO was not updated, show what is still on disk.
+        if (result.failed()) bypassButton.setToggleState(systemState.configured && systemState.bypassed, juce::dontSendNotification);
+        logs.event("dsp", "dsp.bypass.changed", "[EQ] Bypass changed", result.wasOk() ? "success" : "failed",
+            fields({{"bypassed", bypassButton.getToggleState()}}), {}, -1, result.wasOk() ? "" : "bypass_not_applied"); repaint();
     };
     swapButton.onClick = [this] { dirty = true; rebuildAt = 0; repaint(); };
     propertyOptions.applicationName = "Soundee"; propertyOptions.filenameSuffix = ".settings";
@@ -214,7 +227,16 @@ MainComponent::MainComponent(bool headless, juce::File diagnosticDirectory)
     statusLabel.setText(status, juce::dontSendNotification);
     startTimerHz(30);
 }
+void MainComponent::prepareForShutdown() {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    // A debounced edit is otherwise saved to settings but never reaches APO,
+    // which keeps processing the old EQ after Soundee exits.
+    if (dirty && profile) rebuild();
+    saveSettings(false);
+}
 MainComponent::~MainComponent() {
+    prepareForShutdown();
     windowsMeter.reset();
     notifications.reset();
     verification.reset();
@@ -222,7 +244,7 @@ MainComponent::~MainComponent() {
     if (installerProcess) CloseHandle(static_cast<HANDLE>(installerProcess));
     if (endpointProcess) CloseHandle(static_cast<HANDLE>(endpointProcess));
     stopTimer();
-    saveSettings(); setLookAndFeel(nullptr);
+    setLookAndFeel(nullptr);
 }
 Settings MainComponent::settings() const {
     Settings s { amount.getValue() / 100.0, boost.getValue(), low.getValue(), high.getValue(), swapButton.getToggleState() };
@@ -241,7 +263,9 @@ bool MainComponent::loadProfile(const juce::File& file) {
         if (backedUp.failed()) throw std::runtime_error(backedUp.getErrorMessage().toStdString());
         if (getNumRows() >= 128) throw std::runtime_error("Up to 128 listening profiles are supported. Remove a profile before importing another.");
         saveSelectedPreset();
-        ListeningPreset item; item.name = loaded->name; item.calibrationPath = retained.getFullPathName(); item.settings = settings();
+        ListeningPreset item; item.name = loaded->name.trim().substring(0, 256);
+        if (item.name.isEmpty()) item.name = "Imported calibration";
+        item.calibrationPath = retained.getFullPathName(); item.settings = settings();
         loaded->source = retained;
         if (const auto* current = library.selected()) { item.outputGuid = current->outputGuid; item.outputName = current->outputName; }
         library.presets.push_back(std::move(item)); library.select(static_cast<int>(library.presets.size()) - 1);
@@ -283,7 +307,7 @@ void MainComponent::rebuild() {
     healthLabel.setTooltip(processingDescription());
     if (systemEnabled && !switchingPreset) syncPresetOutput();
 }
-juce::Result MainComponent::saveSettings() {
+juce::Result MainComponent::saveSettings(bool reportErrors) {
     saveSelectedPreset();
     if (!preferences) return juce::Result::ok();
     if (profile) preferences->setValue("profile", profile->source.getFullPathName());
@@ -294,8 +318,18 @@ juce::Result MainComponent::saveSettings() {
     preferences->setValue("systemEnabled", systemEnabled);
     preferences->setValue("closeToTray", closeToTray);
     preferences->setValue("meterWindowsMix", meterWindowsMix);
-    if (preferences->saveIfNeeded()) return juce::Result::ok();
-    return juce::Result::fail("Unable to save Soundee settings. Check that the settings folder is writable, then retry.");
+    if (preferences->saveIfNeeded()) {
+        if (settingsSaveFailed) { settingsSaveFailed = false; status = "Soundee settings saved."; logs.event("settings", "settings.save.recovered", "[Settings] Settings saved after an earlier failure"); }
+        return juce::Result::ok();
+    }
+    const auto failure = juce::Result::fail("Unable to save Soundee settings. Check that the settings folder is writable and has free space. "
+        "Recent changes will be lost when Soundee closes until settings can be saved.");
+    // Report once per failure streak; every later save retries silently, and
+    // the status line keeps showing the problem until a save succeeds.
+    if (!settingsSaveFailed) logs.event("settings", "settings.save.failed", "[Settings] Settings could not be saved", "failed", {}, {}, -1, "settings_write_failed");
+    if (reportErrors && !settingsSaveFailed) showError(failure.getErrorMessage()); else if (reportErrors) status = failure.getErrorMessage();
+    settingsSaveFailed = true;
+    return failure;
 }
 void MainComponent::timerCallback() {
     if (backendDownload && !backendDownload->isThreadRunning()) {
@@ -343,7 +377,13 @@ void MainComponent::timerCallback() {
         }
     }
     if (!noDevice && ((notifications && notifications->consumeChange()) || juce::Time::getMillisecondCounterHiRes() >= nextSystemRefresh)) {
-        auto outputs = SystemEq::outputs();
+        bool enumerated = false; auto outputs = SystemEq::outputs(&enumerated);
+        if (!enumerated) {
+            // Windows audio is restarting or COM failed: keep the last known list.
+            nextSystemRefresh = juce::Time::getMillisecondCounterHiRes() + 1000;
+            logs.event("output", "output.enumeration.failed", "[Output] Windows playback devices could not be listed", "degraded", {}, {}, -1, "endpoint_enumeration_failed");
+            outputs = availableOutputs;
+        }
         bool changed = outputs.size() != availableOutputs.size();
         if (!changed) for (size_t i = 0; i < outputs.size(); ++i) {
             const auto& a = outputs[i]; const auto& b = availableOutputs[i];
@@ -355,7 +395,13 @@ void MainComponent::timerCallback() {
         for (const auto& output : availableOutputs) if (output.isDefault) { handleDefaultOutput(output); break; }
         refreshSystemEq(); nextSystemRefresh = juce::Time::getMillisecondCounterHiRes() + (notifications && notifications->registered() ? 5000 : 500);
     }
+    if (controlsLockedForSwitch && !juce::ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown()) { controlsLockedForSwitch = false; gestureInProgress = false; }
     if (dirty && juce::Time::getMillisecondCounterHiRes() >= rebuildAt) rebuild();
+    if (systemSyncFailed && systemEnabled && !dirty && juce::Time::getMillisecondCounterHiRes() >= systemSyncRetryAt) {
+        // Retry quietly after a failed APO write (for example config.txt locked by
+        // an editor or antivirus) so APO does not keep running stale settings.
+        if (syncPresetOutput(false).wasOk()) status = "System EQ updated after an earlier write failure.";
+    }
     exportButton.setEnabled(profile != nullptr); impulseButton.setEnabled(profile != nullptr);
     systemButton.setEnabled(endpointProcess == nullptr);
     importButton.setEnabled(getNumRows() < 128); flatButton.setEnabled(getNumRows() < 128);
@@ -376,7 +422,7 @@ void MainComponent::timerCallback() {
 }
 void MainComponent::showError(const juce::String& error) {
     status = error; statusLabel.setText(status, juce::dontSendNotification);
-    if (!noDevice) juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "Soundee", error);
+    if (!noDevice && !shuttingDown) juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "Soundee", error);
 }
 void MainComponent::chooseProfile() {
     chooser = std::make_unique<juce::FileChooser>("Open SoundID speaker profile", juce::File(), "*.swproj");
@@ -390,13 +436,16 @@ void MainComponent::exportFile(bool impulse) {
         juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
             .getChildFile(impulse ? "soundee-stereo.wav" : "soundee.txt"), impulse ? "*.wav" : "*.txt");
     auto safe = juce::Component::SafePointer<MainComponent>(this);
+    // Export what was showing when the dialog opened, even if Follow Windows
+    // selects another profile while the dialog is open.
+    auto exported = std::make_shared<const Profile>(*profile); const auto controls = settings(); const auto sampleRate = rate.load();
     chooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
         | juce::FileBrowserComponent::warnAboutOverwriting,
-        [safe, impulse](const juce::FileChooser& dialog) {
-            if (!safe || dialog.getResult() == juce::File() || !safe->profile) return;
+        [safe, impulse, exported, controls, sampleRate](const juce::FileChooser& dialog) {
+            if (!safe || dialog.getResult() == juce::File()) return;
             const auto start = juce::Time::getMillisecondCounterHiRes();
-            auto result = impulse ? exportImpulse(designFilters(*safe->profile, safe->settings(), safe->rate.load()), dialog.getResult())
-                                  : exportApo(*safe->profile, safe->settings(), dialog.getResult(), safe->rate.load());
+            auto result = impulse ? exportImpulse(designFilters(*exported, controls, sampleRate), dialog.getResult())
+                                  : exportApo(*exported, controls, dialog.getResult(), sampleRate);
             safe->logs.event("export", result.wasOk() ? "export.completed" : "export.failed", "[Export] Calibration export finished",
                 result.wasOk() ? "success" : "failed", fields({{"format", impulse ? "stereo_fir" : "equalizer_apo"}}), {},
                 juce::Time::getMillisecondCounterHiRes() - start, result.wasOk() ? "" : "file_write_failed");
@@ -473,7 +522,14 @@ void MainComponent::enableSystemEq(const OutputEndpoint& chosen) {
         launch.lpVerb = L"runas"; const auto file = SystemEq::nativePath(helper);
         if (file.isEmpty()) { pendingProfileId.clear(); showError("Unable to resolve the endpoint helper's Windows path."); return; }
         const auto arguments = "--attach " + selected.guid;
+        // Equalizer APO's installer code writes its registry backup (.reg) to the
+        // working directory. Give it a Soundee-owned folder, not System32 or
+        // wherever Soundee happened to be started from.
+        const auto backupFolder = juce::File(juce::SystemStats::getEnvironmentVariable("LOCALAPPDATA",
+            juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getFullPathName())).getChildFile("Soundee/endpoint-backups");
+        backupFolder.createDirectory(); const auto workingDirectory = SystemEq::nativePath(backupFolder);
         launch.lpFile = file.toWideCharPointer(); launch.lpParameters = arguments.toWideCharPointer(); launch.nShow = SW_HIDE;
+        if (workingDirectory.isNotEmpty()) launch.lpDirectory = workingDirectory.toWideCharPointer();
         if (ShellExecuteExW(&launch) && launch.hProcess) endpointProcess = launch.hProcess;
         else {
             pendingProfileId.clear();

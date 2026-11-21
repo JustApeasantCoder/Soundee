@@ -568,7 +568,9 @@ void RegistryHelper::saveToFile(wstring key, vector<wstring> valuenames, wstring
 		throw RegistryException(L"Error while opening file " + filepath + L" for writing");
 
 	stream << L"Windows Registry Editor Version 5.00\n" << endl;
-	stream << L"[HKEY_LOCAL_MACHINE\\" << key << L"]" << endl;
+	// Soundee: callers pass full key paths; do not prefix the hive twice, or
+	// the backup imports into a nonexistent HKEY_LOCAL_MACHINE\HKEY_LOCAL_MACHINE key.
+	stream << L"[" << (key.rfind(L"HKEY_", 0) == 0 ? key : L"HKEY_LOCAL_MACHINE\\" + key) << L"]" << endl;
 	for (vector<wstring>::iterator it = valuenames.begin(); it != valuenames.end(); it++)
 	{
 		wstring& valuename = *it;

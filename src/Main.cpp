@@ -136,6 +136,14 @@ int selfTest(const juce::File& input, const juce::File& folder) {
     }
 }
 
+// Isolated QA modes. Each uses its own folders, so it may run beside the app.
+// --smoke-ui is deliberately absent: it drives the live configuration, so it
+// must never run beside a live instance.
+const juce::StringArray& isolatedModes() {
+    static const juce::StringArray modes {"--self-test", "--ui-test", "--system-eq-test", "--system-eq-status", "--screenshot",
+        "--desktop-smoke", "--meter-smoke", "--backend-download", "--compare-recordings", "--verify-backend", "--disable-system-eq"};
+    return modes;
+}
 class App : public juce::JUCEApplication, private juce::Timer {
 public:
     const juce::String getApplicationName() override { return "Soundee"; }
@@ -145,12 +153,19 @@ public:
         // QA processes use independent folders and may run alongside the app.
         const auto parameters = juce::StringArray::fromTokens(getCommandLineParameters(), true);
         const auto first = parameters.isEmpty() ? juce::String() : parameters[0];
-        return juce::StringArray {"--self-test", "--ui-test", "--system-eq-test", "--system-eq-status", "--screenshot", "--smoke-ui",
-            "--desktop-smoke", "--meter-smoke", "--backend-download", "--compare-recordings", "--verify-backend"}.contains(first);
+        return isolatedModes().contains(first.unquoted());
     }
     void initialise(const juce::String& command) override {
         auto args = juce::StringArray::fromTokens(command, true); args.removeEmptyStrings();
         for (auto& arg : args) arg = arg.unquoted();
+        if (args.size() == 1 && args[0] == "--disable-system-eq") {
+            // Used by the uninstaller: remove Soundee's include from config.txt so
+            // no correction keeps running once the app is gone. Profiles, backups
+            // and active.txt are preserved.
+            const auto result = SystemEq::disable(SystemEq::configDirectory());
+            if (result.failed()) std::fprintf(stderr, "Soundee: %s\n", result.getErrorMessage().toRawUTF8());
+            setApplicationReturnValue(result.wasOk() ? 0 : 1); quit(); return;
+        }
         if (args.size() >= 3 && args[0] == "--verify-backend") {
             const auto folder = juce::File(args[2]); folder.createDirectory();
             try {
@@ -243,6 +258,12 @@ public:
             }
             quit(); return;
         }
+        // An isolated mode with missing arguments must not fall through to a
+        // second, unlocked live instance of the app.
+        if (!args.isEmpty() && (isolatedModes().contains(args[0]) || (args[0] == "--smoke-ui" && args.size() < 2))) {
+            std::fprintf(stderr, "Soundee: missing arguments for %s\n", args[0].toRawUTF8());
+            setApplicationReturnValue(2); quit(); return;
+        }
         window = std::make_unique<Window>(args.size() >= 2 && args[0] == "--smoke-ui"
             ? juce::File(args[1]).getChildFile("native-logs") : juce::File(), args.contains("--background"));
         createTray(); startTimerHz(1);
@@ -264,7 +285,12 @@ public:
             static_cast<MainComponent*>(window->getContentComponent())->loadProfile(juce::File(args[0]));
     }
     void shutdown() override { stopTimer(); tray.reset(); window.reset(); meter.reset(); meterLogs.reset(); }
-    void systemRequestedQuit() override { quit(); }
+    void systemRequestedQuit() override {
+        // Windows sends WM_QUERYENDSESSION here at sign-out/shutdown and may end
+        // the process before the posted quit runs, so persist pending work now.
+        if (window) static_cast<MainComponent*>(window->getContentComponent())->prepareForShutdown();
+        quit();
+    }
     void anotherInstanceStarted(const juce::String& command) override {
         if (!window) return;
         auto args = juce::StringArray::fromTokens(command, true); args.removeEmptyStrings();
@@ -310,7 +336,11 @@ private:
             if (event.mods.isPopupMenu()) showMenu();
             else if (event.mods.isLeftButtonDown() && app.window) {
                 auto* component = static_cast<MainComponent*>(app.window->getContentComponent());
-                if (component->traySwitchEnabled()) component->cycleTrayProfile(); else app.showWindow();
+                if (!component->traySwitchEnabled()) app.showWindow();
+                else if (const auto result = component->cycleTrayProfile(); result.failed()) {
+                    // Show the reason beside the window rather than as a lone dialog.
+                    app.showWindow(); component->showError(result.getErrorMessage());
+                }
                 setIconTooltip(component->trayDescription());
             }
         }

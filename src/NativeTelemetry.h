@@ -11,6 +11,13 @@
 
 namespace soundee {
 constexpr LONG telemetryMagic = 0x53454532;
+// Bump with any TelemetrySlot/TelemetryPage layout change; it is also part of
+// the file name, so an older DLL still loaded in the audio engine keeps its
+// own file instead of locking newer readers out.
+constexpr uint32_t telemetryVersion = 2;
+// Ticks are sampled on different threads/processes; never let a slightly newer
+// writer timestamp wrap an unsigned subtraction into a huge age.
+inline uint64_t ticksSince(uint64_t now, uint64_t then) noexcept { return then > now ? 0 : now - then; }
 struct alignas(8) TelemetrySlot {
     volatile LONG owner = 0, sequence = 0;
     uint64_t updated = 0, token = 0, frames = 0;
@@ -27,7 +34,7 @@ struct NativeReading {
     double sampleRate = 0;
     float reductionDb = 0;
     uint32_t latency = 0, instances = 0;
-    uint64_t frames = 0;
+    uint64_t frames = 0, ageMs = 0;
     std::array<uint64_t, 2> lastClipAt{};
 };
 // File-backed shared pages cross the audio service/user session boundary.
@@ -56,8 +63,8 @@ public:
         if (!mapping) { close(); return false; }
         page = static_cast<TelemetryPage*>(MapViewOfFile(mapping, writer ? FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, sizeof(TelemetryPage)));
         if (!page) { close(); return false; }
-        if (writer && page->magic == 0) { page->version = 2; InterlockedExchange(&page->magic, telemetryMagic); }
-        if (page->magic != telemetryMagic || page->version != 2) { close(); return false; }
+        if (writer && page->magic == 0) { page->version = telemetryVersion; InterlockedExchange(&page->magic, telemetryMagic); }
+        if (page->magic != telemetryMagic || page->version != telemetryVersion) { close(); return false; }
         owner = static_cast<LONG>((GetCurrentProcessId() * 2654435761u) ^ GetTickCount() ^ reinterpret_cast<uintptr_t>(this));
         if (!owner) owner = 1;
         return true;
@@ -77,7 +84,7 @@ public:
             slot = nullptr;
             for (auto& candidate : page->slots) {
                 const LONG existing = candidate.owner;
-                if ((existing == 0 || now - candidate.updated > 5000)
+                if ((existing == 0 || ticksSince(now, candidate.updated) > 5000)
                     && InterlockedCompareExchange(&candidate.owner, owner, existing) == existing) {
                     slot = &candidate;
                     // A terminated audio process may have left an odd sequence.
@@ -93,7 +100,7 @@ public:
         InterlockedIncrement(&slot->sequence);
     }
     NativeReading read(uint64_t token) const noexcept {
-        NativeReading result;
+        NativeReading result; result.ageMs = UINT64_MAX;
         if (!page) return result;
         const auto now = GetTickCount64();
         for (const auto& source : page->slots) {
@@ -104,8 +111,8 @@ public:
             const std::array<float, 2> peak {source.peaks[0], source.peaks[1]}, rms {source.rms[0], source.rms[1]};
             const std::array<uint64_t, 2> clippedAt {source.lastClipAt[0], source.lastClipAt[1]};
             const auto latency = source.latency; const float reduction = source.reductionDb;
-            MemoryBarrier(); if (before != source.sequence || sourceOwner != source.owner || fingerprint != token || now - updated > 1500) continue;
-            result.connected = true; ++result.instances; result.frames += frames; result.sampleRate = rate;
+            MemoryBarrier(); if (before != source.sequence || sourceOwner != source.owner || fingerprint != token || ticksSince(now, updated) > 1500) continue;
+            result.connected = true; ++result.instances; result.ageMs = std::min(result.ageMs, ticksSince(now, updated)); result.frames += frames; result.sampleRate = rate;
             result.latency = std::max(result.latency, latency); result.reductionDb = std::max(result.reductionDb, reduction);
             for (size_t c = 0; c < 2; ++c) {
                 result.peak[c] = std::max(result.peak[c], peak[c]); result.rms[c] = std::max(result.rms[c], rms[c]);

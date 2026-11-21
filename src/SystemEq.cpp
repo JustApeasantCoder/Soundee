@@ -68,8 +68,9 @@ bool SystemEq::validGuid(const juce::String& text) {
 juce::String SystemEq::stageName(ApoStage stage) {
     return stage == ApoStage::preMix ? "pre-mix" : stage == ApoStage::postMix ? "post-mix" : "none";
 }
-std::vector<OutputEndpoint> SystemEq::outputs() {
+std::vector<OutputEndpoint> SystemEq::outputs(bool* enumerated) {
     std::vector<OutputEndpoint> result;
+    if (enumerated) *enumerated = false;
     const auto initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     {
         using Microsoft::WRL::ComPtr;
@@ -77,7 +78,9 @@ std::vector<OutputEndpoint> SystemEq::outputs() {
         if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                 IID_PPV_ARGS(enumerator.GetAddressOf())))
             && SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, collection.GetAddressOf()))) {
-            UINT count = 0; collection->GetCount(&count);
+            UINT count = 0;
+            const bool counted = SUCCEEDED(collection->GetCount(&count));
+            if (enumerated) *enumerated = counted;
             juce::String defaultId; ComPtr<IMMDevice> defaultDevice;
             if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, defaultDevice.GetAddressOf()))) {
                 LPWSTR id = nullptr;
@@ -118,21 +121,38 @@ juce::Result SystemEq::editRoot(const juce::MemoryBlock& bytes, bool enable, juc
     std::string text(static_cast<const char*>(bytes.getData()), bytes.getSize());
     if (text.find('\0') != std::string::npos) return juce::Result::fail("The APO configuration uses an unsupported encoding. Convert config.txt to UTF-8 first.");
     const auto begin = text.find(beginMarker), end = text.find(endMarker);
+    // A marker may follow a UTF-8 byte-order mark or indentation that an editor
+    // added later; it must still be recognised so Soundee can update or remove it.
+    const auto lineStart = [&](size_t position) {
+        auto start = position; while (start > 0 && (text[start - 1] == ' ' || text[start - 1] == '\t')) --start;
+        const bool valid = start == 0 || text[start - 1] == '\n' || (start == 3 && text.compare(0, 3, "\xEF\xBB\xBF") == 0);
+        return valid ? start : std::string::npos;
+    };
+    const auto blockStart = begin == std::string::npos ? std::string::npos : lineStart(begin);
     if ((begin == std::string::npos) != (end == std::string::npos)
-        || (begin != std::string::npos && (end < begin || (begin > 0 && text[begin - 1] != '\n')
-            || (end > 0 && text[end - 1] != '\n') || text.find(beginMarker, begin + 1) != std::string::npos
+        || (begin != std::string::npos && (end < begin || blockStart == std::string::npos || lineStart(end) == std::string::npos
+            || text.find(beginMarker, begin + 1) != std::string::npos
             || text.find(endMarker, end + 1) != std::string::npos)))
         return juce::Result::fail("Soundee's configuration block is damaged or duplicated. Restore config.txt from its backup first.");
-    const auto insertion = begin;
-    juce::String restoreStage = stageName(stage);
+    const auto insertion = blockStart;
+    juce::String restoreStage = stageName(stage), restoreDevice = "ALL", restoreChannel = "ALL";
     if (begin == std::string::npos) {
-        // Keep an explicit user scope when the managed block is first appended.
-        for (const auto& line : juce::StringArray::fromLines(juce::String::fromUTF8(text.data(), static_cast<int>(text.size()))))
-            if (line.trimStart().startsWith("Stage:")) restoreStage = line.fromFirstOccurrenceOf(":", false, false).trim();
+        // Keep the user's explicit scope in effect after the managed block, so
+        // filters they append later apply to the same devices/channels/stage as
+        // before Soundee was enabled (and still do after it is disabled).
+        for (const auto& line : juce::StringArray::fromLines(juce::String::fromUTF8(text.data(), static_cast<int>(text.size())))) {
+            const auto trimmed = line.trimStart(); const auto value = trimmed.fromFirstOccurrenceOf(":", false, false).trim();
+            if (trimmed.startsWithIgnoreCase("Stage:")) restoreStage = value;
+            if (trimmed.startsWithIgnoreCase("Device:") && value.isNotEmpty()) restoreDevice = value;
+            if (trimmed.startsWithIgnoreCase("Channel:") && value.isNotEmpty()) restoreChannel = value;
+        }
     }
     if (begin != std::string::npos) {
         const auto oldBlock = juce::String::fromUTF8(text.data() + begin, static_cast<int>(end - begin));
         restoreStage = metadata(oldBlock, "# soundee_restore_stage: ");
+        // Blocks written before 0.1.11 always restored ALL.
+        if (const auto device = metadata(oldBlock, "# soundee_restore_device: "); device.isNotEmpty()) restoreDevice = device;
+        if (const auto channel = metadata(oldBlock, "# soundee_restore_channel: "); channel.isNotEmpty()) restoreChannel = channel;
         // Older versions left the selected stage in scope after the block.
         // Retain that scope when upgrading, even if the output's stage changes.
         if (restoreStage.isEmpty()) restoreStage = metadata(oldBlock, "Stage: ");
@@ -142,7 +162,7 @@ juce::Result SystemEq::editRoot(const juce::MemoryBlock& bytes, bool enable, juc
             return juce::Result::fail("Soundee's configuration end marker is damaged.");
         if (after < text.size() && text[after] == '\r') ++after;
         if (after < text.size() && text[after] == '\n') ++after;
-        text.erase(begin, after - begin);
+        text.erase(blockStart, after - blockStart);
     }
     // Unmanaged includes would apply the calibration twice; do not rewrite them.
     const auto lower = juce::String::fromUTF8(text.data(), static_cast<int>(text.size())).toLowerCase();
@@ -153,9 +173,11 @@ juce::Result SystemEq::editRoot(const juce::MemoryBlock& bytes, bool enable, juc
         const std::string newline = text.find("\r\n") != std::string::npos ? "\r\n" : "\n";
         if (insertion == std::string::npos && !text.empty() && text.back() != '\n') text += newline;
         const auto block = std::string(beginMarker) + newline + "# soundee_restore_stage: " + restoreStage.toStdString() + newline
+            + "# soundee_restore_device: " + restoreDevice.toStdString() + newline
+            + "# soundee_restore_channel: " + restoreChannel.toStdString() + newline
             + "Device: ALL" + newline + "Stage: " + stageName(stage).toStdString() + newline
-            + "Channel: ALL" + newline + includeLine + newline + "Device: ALL" + newline + "Stage: " + restoreStage.toStdString()
-            + newline + "Channel: ALL" + newline + endMarker + newline;
+            + "Channel: ALL" + newline + includeLine + newline + "Device: " + restoreDevice.toStdString() + newline + "Stage: " + restoreStage.toStdString()
+            + newline + "Channel: " + restoreChannel.toStdString() + newline + endMarker + newline;
         text.insert(insertion == std::string::npos ? text.size() : insertion, block);
     }
     edited = juce::MemoryBlock(text.data(), text.size());
@@ -183,6 +205,17 @@ SystemEqState SystemEq::state(const juce::File& directory) {
     result.configured = validGuid(result.endpointGuid) && active.contains("Device: " + result.endpointGuid)
         && active.contains("# SOUNDEE MANAGED CORRECTION") && result.stage != ApoStage::none;
     return result;
+}
+namespace {
+// Keep the newest backups only. Bluetooth reconnects and Windows audio restarts
+// can otherwise add two files per cycle forever.
+void pruneBackups(const juce::File& backups, int keep = 40) {
+    juce::Array<juce::File> files; backups.findChildFiles(files, juce::File::findFiles, false, "config-*.txt");
+    if (files.size() <= keep) return;
+    std::sort(files.begin(), files.end(), [](const juce::File& a, const juce::File& b) {
+        return a.getLastModificationTime() > b.getLastModificationTime(); });
+    for (int i = keep; i < files.size(); ++i) files.getReference(i).deleteFile();
+}
 }
 juce::Result SystemEq::configure(const juce::File& directory, const OutputEndpoint& output,
     const Profile& profile, const Settings& settings, bool bypassed, double rate) {
@@ -213,6 +246,7 @@ juce::Result SystemEq::configure(const juce::File& directory, const OutputEndpoi
         auto backups = managed.getChildFile("backups"); if (backups.createDirectory().failed()) return juce::Result::fail("Unable to create the configuration backup folder.");
         const auto backup = backups.getChildFile("config-" + juce::String(juce::Time::currentTimeMillis()) + "-" + juce::Uuid().toString() + ".txt");
         if (!backup.replaceWithData(original.getData(), original.getSize())) return juce::Result::fail("Unable to back up config.txt; activation was cancelled.");
+        pruneBackups(backups);
     }
     const auto active = managed.getChildFile("active.txt"); juce::MemoryBlock previous;
     const bool existed = active.existsAsFile();
@@ -237,6 +271,7 @@ juce::Result SystemEq::configure(const juce::File& directory, const OutputEndpoi
         return juce::Result::fail(restored ? "Unable to update config.txt; the previous correction was restored."
             : "Unable to update config.txt or restore the correction. Disable Soundee and restore its configuration backup.");
     }
+    NativeBridge::removeUnusedModules(managed, dsp);
     return juce::Result::ok();
 }
 juce::Result SystemEq::disable(const juce::File& directory) {
@@ -248,6 +283,7 @@ juce::Result SystemEq::disable(const juce::File& directory) {
     auto backups = directory.getChildFile("Soundee/backups"); if (backups.createDirectory().failed()) return juce::Result::fail("Unable to back up config.txt before disabling.");
     if (!backups.getChildFile("config-disabled-" + juce::Uuid().toString() + ".txt").replaceWithData(original.getData(), original.getSize()))
         return juce::Result::fail("Unable to back up config.txt before disabling.");
+    pruneBackups(backups);
     juce::MemoryBlock currentRoot;
     if (!root.loadFileAsData(currentRoot) || currentRoot != original)
         return juce::Result::fail("config.txt changed while disabling Soundee. The newer settings were preserved; retry disabling.");
@@ -291,6 +327,16 @@ juce::var SystemEq::runChecks(const Profile& profile, const juce::File& folder) 
     require(disable(directory).wasOk() && root.loadFileAsString() == original, "Stage migration changed unrelated configuration");
     juce::MemoryBlock base = utf8(original), added;
     require(editRoot(base, true, added).wasOk(), "Root edit failed");
+    {
+        const auto scoped = juce::String::fromUTF8(static_cast<const char*>(added.getData()), static_cast<int>(added.getSize())).replace("\r", "");
+        require(scoped.contains("Include: Soundee/active.txt\nDevice: another-output\n") && scoped.contains("\nChannel: R\n# END SOUNDEE SYSTEM EQ"),
+            "The managed block changed the device/channel scope of later user filters");
+        // An editor saved the file with a byte-order mark directly before the block.
+        const char bom[] = {'\xEF', '\xBB', '\xBF'}; juce::MemoryBlock withBom(bom, sizeof(bom)), bomEdited;
+        withBom.append(utf8(scoped.substring(scoped.indexOf("# BEGIN SOUNDEE"))).getData(), utf8(scoped.substring(scoped.indexOf("# BEGIN SOUNDEE"))).getSize());
+        require(editRoot(withBom, false, bomEdited).wasOk() && !juce::String::fromUTF8(static_cast<const char*>(bomEdited.getData()),
+            static_cast<int>(bomEdited.getSize())).contains("SOUNDEE"), "A byte-order mark before the managed block made it unremovable");
+    }
     auto withFollowingEdits = utf8(juce::String::fromUTF8(static_cast<const char*>(added.getData()), static_cast<int>(added.getSize())) + "Preamp: -1 dB\r\n");
     require(editRoot(withFollowingEdits, true, added).wasOk() && added == withFollowingEdits, "An update reordered the user's later filters");
     require(editRoot(withFollowingEdits, false, added).wasOk() && added == utf8(original + "Preamp: -1 dB\r\n"), "Disable deleted later user edits");
@@ -312,6 +358,12 @@ juce::var SystemEq::runChecks(const Profile& profile, const juce::File& folder) 
     const char utf16[] = {'#', '\0', 'a', '\0'}; malformed = juce::MemoryBlock(utf16, sizeof(utf16));
     require(editRoot(malformed, true, edited).failed(), "Unsupported encoding was accepted");
     require(!validGuid("{11111111}; Device: ALL"), "Device command injection was accepted");
+    // Regression (0.1.11): callers that do not ask for the enumeration status
+    // must still receive every output. Read-only; no device state changes.
+    {
+        bool enumerated = false; const auto reported = outputs(&enumerated); const auto plain = outputs();
+        require(!enumerated || plain.size() == reported.size(), "Output enumeration differs when its status is not requested");
+    }
     juce::Array<juce::File> backups; directory.getChildFile("Soundee/backups").findChildFiles(backups, juce::File::findFiles, false);
     require(backups.size() >= 2, "Configuration backups were not created");
     const auto demo = juce::String("Preamp: -6 dB\nInclude: example.txt\nGraphicEQ: 25 0; 40 0; 63 0; 100 0; 160 0; 250 0; 400 0; 630 0; 1000 0; 1600 0; 2500 0; 4000 0; 6300 0; 10000 0; 16000 0");

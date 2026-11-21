@@ -17,12 +17,17 @@ juce::Result ProfileArchive::retainCalibration(const juce::File& source, const j
 juce::Result ProfileArchive::write(const ListeningProfiles& library, const juce::File& archive) {
     auto manifestLibrary = juce::JSON::parse(library.serialize());
     juce::Array<juce::var> calibrations; juce::ZipFile::Builder builder; std::set<juce::String> included;
+    juce::int64 total = 0;
     for (int i = 0; i < static_cast<int>(library.presets.size()); ++i) {
         const auto& preset = library.presets[static_cast<size_t>(i)];
         manifestLibrary["presets"][i].getDynamicObject()->setProperty("calibration_path", "");
         if (preset.calibrationPath.isEmpty()) continue;
         const juce::File file(preset.calibrationPath);
         try { Profile::load(file); } catch (...) { return juce::Result::fail("Cannot back up " + preset.name + ": its calibration is unavailable."); }
+        // Mirror the import limits so a backup that saves can always be restored.
+        if (file.getSize() > maxCalibrationBytes || (total += file.getSize()) > maxTotalCalibrationBytes)
+            return juce::Result::fail("This backup would exceed the " + juce::String(maxTotalCalibrationBytes / (1024 * 1024))
+                + " MB calibration limit. Export fewer profiles at a time.");
         const auto hash = juce::SHA256(file).toHexString(), entry = "calibrations/" + hash + ".swproj";
         manifestLibrary["presets"][i].getDynamicObject()->setProperty("calibration_hash", hash);
         if (included.insert(entry).second) builder.addFile(file, 6, entry);
@@ -34,11 +39,26 @@ juce::Result ProfileArchive::write(const ListeningProfiles& library, const juce:
     juce::TemporaryFile temporary(archive);
     auto output = temporary.getFile().createOutputStream();
     if (!output || !builder.writeToStream(*output, nullptr)) return juce::Result::fail("Unable to write the Soundee backup.");
-    output->flush(); output.reset();
+    // ZipFile::Builder ignores stream write errors, so check the stream and
+    // reopen the archive before replacing an existing backup.
+    output->flush(); const bool written = output->getStatus().wasOk(); output.reset();
+    if (!written) return juce::Result::fail("Unable to write the Soundee backup. The disk may be full; the previous file was preserved.");
+    {
+        juce::ZipFile check(temporary.getFile());
+        const auto* manifestEntry = check.getEntry("manifest.json");
+        if (check.getNumEntries() != static_cast<int>(included.size()) + 1 || !manifestEntry
+            || temporary.getFile().getSize() > maxArchiveBytes)
+            return juce::Result::fail("The Soundee backup could not be verified after writing. The previous file was preserved.");
+        std::unique_ptr<juce::InputStream> stream(check.createStreamForEntry(*manifestEntry)); juce::MemoryBlock writtenManifest;
+        if (!stream || stream->readIntoMemoryBlock(writtenManifest) != manifest.getNumBytesAsUTF8()
+            || writtenManifest.toString() != manifest)
+            return juce::Result::fail("The Soundee backup could not be verified after writing. The previous file was preserved.");
+    }
     return temporary.overwriteTargetFileWithTemporary() ? juce::Result::ok() : juce::Result::fail("Unable to finish the backup; the previous file was preserved.");
 }
 juce::Result ProfileArchive::read(const juce::File& archive, const juce::File& store, ListeningProfiles& target) {
-    if (!archive.existsAsFile() || archive.getSize() > 256 * 1024 * 1024) return juce::Result::fail("This backup is missing or exceeds 256 MB.");
+    if (!archive.existsAsFile() || archive.getSize() > maxArchiveBytes)
+        return juce::Result::fail("This backup is missing or exceeds " + juce::String(maxArchiveBytes / (1024 * 1024)) + " MB.");
     juce::ZipFile zip(archive);
     if (zip.getNumEntries() > 129) return juce::Result::fail("This backup contains too many files.");
     const auto* manifestEntry = zip.getEntry("manifest.json");
@@ -54,7 +74,12 @@ juce::Result ProfileArchive::read(const juce::File& archive, const juce::File& s
     for (const auto& p : restored.presets) if (p.calibrationPath.isNotEmpty()) return juce::Result::fail("A portable backup cannot refer to an external calibration path.");
     if (manifest["calibrations"].getArray()->size() > 128) return juce::Result::fail("Invalid calibration list.");
     // Read named entries explicitly. Never extract ZIP paths to the filesystem.
-    struct Imported { juce::String id, hash, name; juce::MemoryBlock data; };
+    // Each calibration is verified in memory, then staged one at a time so the
+    // total backup size is not bounded by available RAM.
+    const auto staging = store.getChildFile("import-" + juce::Uuid().toString());
+    if (staging.createDirectory().failed()) return juce::Result::fail("Unable to stage the backup import.");
+    struct Cleanup { juce::File folder, root; ~Cleanup() { if (folder.isAChildOf(root)) folder.deleteRecursively(); } } cleanup {staging, store};
+    struct Imported { juce::String id, hash, name; };
     std::vector<Imported> imports; std::set<juce::String> identities; juce::int64 total = 0;
     for (const auto& item : *manifest["calibrations"].getArray()) {
         Imported imported; imported.id = item["preset_id"].toString(); imported.hash = item["sha256"].toString(); imported.name = item["filename"].toString();
@@ -65,25 +90,24 @@ juce::Result ProfileArchive::read(const juce::File& archive, const juce::File& s
             return juce::Result::fail("Invalid calibration entry in backup.");
         bool found = false; for (const auto& p : restored.presets) found |= p.id == imported.id;
         const auto* entry = zip.getEntry(entryName);
-        if (!found || !entry || entry->uncompressedSize <= 0 || entry->uncompressedSize > 128 * 1024 * 1024
-            || (total += entry->uncompressedSize) > 256 * 1024 * 1024) return juce::Result::fail("The backup has a missing or oversized calibration.");
-        std::unique_ptr<juce::InputStream> data(zip.createStreamForEntry(*entry));
-        if (!data || data->readIntoMemoryBlock(imported.data, static_cast<ssize_t>(entry->uncompressedSize + 1)) != entry->uncompressedSize
-            || juce::SHA256(imported.data).toHexString() != imported.hash) return juce::Result::fail("A calibration failed its integrity check.");
+        if (!found || !entry || entry->uncompressedSize <= 0 || entry->uncompressedSize > maxCalibrationBytes
+            || (total += entry->uncompressedSize) > maxTotalCalibrationBytes) return juce::Result::fail("The backup has a missing or oversized calibration.");
+        const auto file = staging.getChildFile(imported.hash).getChildFile(imported.name);
+        if (!file.existsAsFile()) {
+            juce::MemoryBlock data;
+            std::unique_ptr<juce::InputStream> stream(zip.createStreamForEntry(*entry));
+            if (!stream || stream->readIntoMemoryBlock(data, static_cast<ssize_t>(entry->uncompressedSize + 1)) != static_cast<size_t>(entry->uncompressedSize)
+                || juce::SHA256(data).toHexString() != imported.hash) return juce::Result::fail("A calibration failed its integrity check.");
+            if (file.getParentDirectory().createDirectory().failed() || !file.replaceWithData(data.getData(), data.getSize()))
+                return juce::Result::fail("Unable to stage a calibration.");
+            try { Profile::load(file); } catch (...) { return juce::Result::fail("The backup contains an unsupported calibration."); }
+        } else if (juce::SHA256(file).toHexString() != imported.hash) return juce::Result::fail("A calibration failed its integrity check.");
         imports.push_back(std::move(imported));
     }
     for (const auto& p : *manifest["library"]["presets"].getArray()) if (p.hasProperty("calibration_hash")) {
         bool found = false;
         for (const auto& item : imports) found |= item.id == p["id"].toString() && item.hash == p["calibration_hash"].toString();
         if (!found) return juce::Result::fail("A calibrated profile is missing its calibration file.");
-    }
-    const auto staging = store.getChildFile("import-" + juce::Uuid().toString());
-    if (staging.createDirectory().failed()) return juce::Result::fail("Unable to stage the backup import.");
-    struct Cleanup { juce::File folder, root; ~Cleanup() { if (folder.isAChildOf(root)) folder.deleteRecursively(); } } cleanup {staging, store};
-    for (const auto& item : imports) {
-        const auto file = staging.getChildFile(item.hash).getChildFile(item.name);
-        if (file.getParentDirectory().createDirectory().failed() || !file.replaceWithData(item.data.getData(), item.data.getSize())) return juce::Result::fail("Unable to stage a calibration.");
-        try { Profile::load(file); } catch (...) { return juce::Result::fail("The backup contains an unsupported calibration."); }
     }
     // Only publish paths after every calibration passed validation.
     for (const auto& item : imports) {

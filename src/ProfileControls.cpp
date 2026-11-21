@@ -1,5 +1,6 @@
 #include "MainComponent.h"
 #include "ProfileArchive.h"
+#include <algorithm>
 #include <cmath>
 
 namespace soundee {
@@ -109,22 +110,52 @@ void MainComponent::rebuildProfileList() {
     profileList.updateContent();
     for (int i = 0; i < getNumRows(); ++i) if (library.presets[static_cast<size_t>(i)].id == library.selectedId) profileList.selectRow(i);
     linkedOutput.clear(juce::dontSendNotification); linkedOutput.addItem("Not linked to an output", 1);
+    linkedOutputChoices.clear();
+    if (nextLinkedOutputId > 1000000000) nextLinkedOutputId = 2;
     int selected = 1;
     const auto* preset = library.selected();
-    for (int i = 0; i < static_cast<int>(availableOutputs.size()); ++i) {
-        const auto& output = availableOutputs[static_cast<size_t>(i)]; linkedOutput.addItem(output.name, i + 2);
-        if (preset && output.guid.equalsIgnoreCase(preset->outputGuid)) selected = i + 2;
+    for (const auto& output : availableOutputs) {
+        const int id = nextLinkedOutputId++; linkedOutputChoices[id] = output.guid; linkedOutput.addItem(output.name, id);
+        if (preset && output.guid.equalsIgnoreCase(preset->outputGuid)) selected = id;
     }
     if (preset && preset->outputGuid.isNotEmpty() && selected == 1) {
-        linkedOutput.addItem(preset->outputName + " (disconnected)", 1000); selected = 1000;
+        const int id = nextLinkedOutputId++; linkedOutputChoices[id] = preset->outputGuid;
+        linkedOutput.addItem(preset->outputName + " (disconnected)", id); selected = id;
     }
     linkedOutput.setSelectedId(selected, juce::dontSendNotification); repaint();
+}
+void MainComponent::showSettingsInControls(const Settings& s) {
+    juce::ScopedValueSetter<bool> updating(updatingControls, true);
+    amount.setValue(s.amount * 100, juce::dontSendNotification);
+    boost.setValue(s.maximumBoost, juce::dontSendNotification);
+    low.setValue(s.low, juce::dontSendNotification); high.setValue(s.high, juce::dontSendNotification);
+    swapButton.setToggleState(s.swap, juce::dontSendNotification);
+    headroomOffset.setValue(s.headroomOffset, juce::dontSendNotification);
+    limiterButton.setToggleState(s.limiterEnabled, juce::dontSendNotification);
+    limiterCeiling.setValue(s.limiterCeiling, juce::dontSendNotification); limiterCeiling.setEnabled(s.limiterEnabled);
+    customButton.setToggleState(s.customEnabled, juce::dontSendNotification);
+}
+void MainComponent::cancelPendingControlEdits() {
+    // Discard typed values that have not been committed: they belong to the
+    // profile that was showing when the user started typing.
+    for (auto* slider : {&amount, &boost, &low, &high, &headroomOffset, &limiterCeiling, &bandFrequency, &bandGain, &bandQ})
+        slider->hideTextBox(true);
+    // A slider drag in progress keeps following the mouse. Ignore it until the
+    // button is released so it cannot edit the newly selected profile.
+    if (!noDevice && juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown()) controlsLockedForSwitch = true;
+    gestureInProgress = false; draggedBand = -1;
+}
+bool MainComponent::rejectEditDuringSwitch() {
+    if (!controlsLockedForSwitch) return false;
+    if (const auto* preset = library.selected()) showSettingsInControls(preset->settings);
+    refreshBandControls(); return true;
 }
 juce::Result MainComponent::selectPreset(int index, bool automatic, bool reportErrors) {
     if (index < 0 || index >= getNumRows()) return juce::Result::fail("This listening profile is no longer available.");
     const auto previousProfileId = library.selectedId;
     if (pendingProfileId.isNotEmpty() && library.presets[static_cast<size_t>(index)].id != pendingProfileId)
         pendingActivationCancelled = true;
+    cancelPendingControlEdits();
     saveSelectedPreset(); auto chosen = library.presets[static_cast<size_t>(index)];
     std::unique_ptr<Profile> loaded; bool missing = false;
     if (chosen.calibrationPath.isNotEmpty()) {
@@ -138,20 +169,10 @@ juce::Result MainComponent::selectPreset(int index, bool automatic, bool reportE
     }
     if (!loaded) loaded = std::make_unique<Profile>(Profile::flat(missing ? "Flat response - calibration unavailable" : chosen.name));
     else loaded->name = chosen.name;
-    {
-        juce::ScopedValueSetter<bool> updating(updatingControls, true);
-        amount.setValue(chosen.settings.amount * 100, juce::dontSendNotification);
-        boost.setValue(chosen.settings.maximumBoost, juce::dontSendNotification);
-        low.setValue(chosen.settings.low, juce::dontSendNotification); high.setValue(chosen.settings.high, juce::dontSendNotification);
-        swapButton.setToggleState(chosen.settings.swap, juce::dontSendNotification);
-        headroomOffset.setValue(chosen.settings.headroomOffset, juce::dontSendNotification);
-        limiterButton.setToggleState(chosen.settings.limiterEnabled, juce::dontSendNotification);
-        limiterCeiling.setValue(chosen.settings.limiterCeiling, juce::dontSendNotification); limiterCeiling.setEnabled(chosen.settings.limiterEnabled);
-        customBands = chosen.settings.bands; customButton.setToggleState(chosen.settings.customEnabled, juce::dontSendNotification);
-        selectedBand = customBands.empty() ? -1 : 0; draggedBand = -1;
-    }
+    showSettingsInControls(chosen.settings);
+    customBands = chosen.settings.bands; selectedBand = customBands.empty() ? -1 : 0; draggedBand = -1;
     library.select(index); profile = std::move(loaded);
-    histories[library.selectedId].commit(settings()); nativeClipResetAt = 0;
+    histories[library.selectedId].commit(settings()); nativeClipBaseline = {};
     refreshBandControls(); rebuildProfileList(); resized();
     { juce::ScopedValueSetter<bool> changing(switchingPreset, true); rebuild(); }
     const auto synchronized = syncPresetOutput(reportErrors); saveSettings();
@@ -191,6 +212,16 @@ void MainComponent::handleDefaultOutput(const OutputEndpoint& output) {
 }
 juce::Result MainComponent::syncPresetOutput(bool reportErrors) {
     if (noDevice || !profile) return juce::Result::ok();
+    const bool alreadyFailing = systemSyncFailed;
+    const auto result = syncPresetOutputNow(reportErrors && !alreadyFailing);
+    systemSyncFailed = result.failed();
+    if (result.failed()) {
+        systemSyncRetryAt = juce::Time::getMillisecondCounterHiRes() + (alreadyFailing ? 5000 : 2000);
+        if (alreadyFailing || !reportErrors) status = result.getErrorMessage() + " Soundee will retry.";
+    }
+    return result;
+}
+juce::Result MainComponent::syncPresetOutputNow(bool reportErrors) {
     const auto* preset = library.selected(); OutputEndpoint selected;
     if (preset) for (const auto& output : availableOutputs) if (output.guid.equalsIgnoreCase(preset->outputGuid)) { selected = output; break; }
     auto meterOutput = selected;
@@ -252,8 +283,11 @@ void MainComponent::moveBand(juce::Point<float> point) {
     refreshBandControls(); dirty = true; rebuildAt = juce::Time::getMillisecondCounterHiRes() + 70; repaint();
 }
 void MainComponent::mouseDown(const juce::MouseEvent& event) {
-    if (!libraryWritable) return;
+    if (!libraryWritable || !event.mods.isLeftButtonDown()) return;
     const auto graph = graphBounds(); if (!graph.contains(event.position)) return;
+    if (!customButton.getToggleState()) {
+        status = "Custom EQ is bypassed. Turn on Custom EQ to add or edit bands."; statusLabel.setText(status, juce::dontSendNotification); return;
+    }
     histories[library.selectedId].commit(settings()); gestureInProgress = true;
     if (isShowing()) grabKeyboardFocus();
     const auto toPoint = [&](const EqBand& band) {
@@ -261,7 +295,7 @@ void MainComponent::mouseDown(const juce::MouseEvent& event) {
             graph.getCentreY() - static_cast<float>(band.gain / 48) * graph.getHeight()};
     };
     selectedBand = -1;
-    if (customButton.getToggleState()) for (int i = static_cast<int>(customBands.size()) - 1; i >= 0; --i)
+    for (int i = static_cast<int>(customBands.size()) - 1; i >= 0; --i)
         if (toPoint(customBands[static_cast<size_t>(i)]).getDistanceFrom(event.position) < 15) { selectedBand = i; break; }
     if (selectedBand < 0) {
         const auto f = 20 * std::pow(1100.0, (event.position.x - graph.getX()) / graph.getWidth());
@@ -278,7 +312,7 @@ void MainComponent::mouseUp(const juce::MouseEvent&) {
 }
 void MainComponent::mouseWheelMove(const juce::MouseEvent& event, const juce::MouseWheelDetails& details) {
     if (!libraryWritable) return;
-    if (!graphBounds().contains(event.position) || selectedBand < 0) return;
+    if (!graphBounds().contains(event.position) || selectedBand < 0 || !customButton.getToggleState()) return;
     bandQ.setValue(juce::jlimit(0.2, 12.0, bandQ.getValue() * std::pow(1.2, details.deltaY * 4)));
 }
 void MainComponent::showMenu() {
@@ -293,8 +327,16 @@ void MainComponent::showMenu() {
     menu.addItem(15, "Meter combined Windows output", true, meterWindowsMix);
     menu.addItem(16, "Tray profile switching...", libraryWritable);
     auto safe = juce::Component::SafePointer<MainComponent>(this);
-    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&menuButton), [safe](int item) {
+    // Profile actions apply to the profile shown when the menu opened. Follow
+    // Windows may select another profile while the menu is open.
+    const auto menuProfileId = library.selectedId;
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&menuButton), [safe, menuProfileId](int item) {
         if (!safe) return;
+        const bool profileAction = item == 1 || item == 2 || item == 4 || item == 5 || item == 6 || item == 7 || item == 8;
+        if (profileAction && safe->library.selectedId != menuProfileId) {
+            safe->status = "The selected profile changed while the menu was open. Nothing was changed; choose the action again.";
+            safe->statusLabel.setText(safe->status, juce::dontSendNotification); return;
+        }
         if (item == 1) safe->exportFile(false); if (item == 2) safe->exportFile(true); if (item == 3) safe->logs.directory.startAsProcess();
         if (item == 4) { safe->swapButton.setToggleState(!safe->swapButton.getToggleState(), juce::dontSendNotification); safe->dirty = true; safe->rebuildAt = 0; }
         if (item == 7) safe->duplicateProfile(); if (item == 8) safe->exportProfiles(false); if (item == 9) safe->chooseBackup();
@@ -309,19 +351,41 @@ void MainComponent::showMenu() {
         if (item == 5 && safe->library.selected()) {
             auto* dialog = new juce::AlertWindow("Rename profile", "Choose a name for this listening profile.", juce::MessageBoxIconType::NoIcon);
             dialog->addTextEditor("name", safe->library.selected()->name); dialog->addButton("Save", 1); dialog->addButton("Cancel", 0);
-            const auto id = safe->library.selectedId;
+            const auto id = menuProfileId;
             dialog->enterModalState(true, juce::ModalCallbackFunction::create([safe, dialog, id](int answer) {
                 if (safe && answer == 1) {
                     const auto name = dialog->getTextEditorContents("name").trim().substring(0, 256);
                     if (name.isNotEmpty()) for (auto& preset : safe->library.presets) if (preset.id == id) { preset.name = name; break; }
-                    safe->saveSettings(); safe->rebuildProfileList();
+                    if (safe->saveSettings().wasOk()) safe->status = "Profile renamed";
+                    safe->rebuildProfileList();
                 }
             }), true);
         }
-        if (item == 6 && safe->getNumRows() > 1) {
-            for (auto i = safe->library.presets.begin(); i != safe->library.presets.end(); ++i) if (i->id == safe->library.selectedId) { safe->library.presets.erase(i); break; }
-            safe->library.selectedId.clear(); safe->selectPreset(0);
-        }
+        if (item == 6 && safe->getNumRows() > 1) safe->confirmRemoveProfile(menuProfileId);
     });
+}
+void MainComponent::confirmRemoveProfile(const juce::String& id) {
+    const ListeningPreset* target = nullptr;
+    for (const auto& preset : library.presets) if (preset.id == id) target = &preset;
+    if (!target || getNumRows() <= 1) return;
+    auto safe = juce::Component::SafePointer<MainComponent>(this);
+    const auto message = "Remove \"" + target->name + "\"? Its custom EQ, A/B snapshots and tray settings will be deleted. This cannot be undone.";
+    if (noDevice) { removeProfile(id); return; }
+    juce::AlertWindow::showOkCancelBox(juce::MessageBoxIconType::WarningIcon, "Remove profile", message, "Remove", "Cancel", nullptr,
+        juce::ModalCallbackFunction::create([safe, id](int answer) { if (safe && answer == 1) safe->removeProfile(id); }));
+}
+void MainComponent::removeProfile(const juce::String& id) {
+    if (getNumRows() <= 1) return;
+    const auto found = std::find_if(library.presets.begin(), library.presets.end(), [&](const ListeningPreset& p) { return p.id == id; });
+    if (found == library.presets.end()) return;
+    const bool wasSelected = library.selectedId == id;
+    if (pendingProfileId == id) pendingActivationCancelled = true;
+    library.presets.erase(found); histories.erase(id);
+    logs.event("profile", "profile.removed", "[Profile] Listening profile removed", "success", fields({{"profile_id", id}}));
+    if (!wasSelected) { if (saveSettings().wasOk()) status = "Profile removed"; rebuildProfileList(); return; }
+    // Choose the profile Follow Windows would choose for the current output,
+    // so system EQ keeps targeting the device that is actually playing.
+    int next = library.forOutput(lastDefaultGuid); if (next < 0) next = 0;
+    library.selectedId.clear(); selectPreset(next);
 }
 }

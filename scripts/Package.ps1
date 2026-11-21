@@ -20,6 +20,9 @@ try {
     $binaryVersion = (Get-Item -LiteralPath (Join-Path $projectRoot 'build\Soundee_artefacts\Release\Soundee.exe')).VersionInfo.ProductVersion
     if ($binaryVersion -ne $version) { throw "Executable version $binaryVersion does not match package version $version" }
     $destination = Join-Path $projectRoot "dist\Soundee-$version"
+    # Start from an empty folder so files from an earlier run of the same
+    # version are not packaged into the zip or the installer.
+    if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Recurse -Force }
     New-Item -ItemType Directory -Path $destination -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $projectRoot 'build\Soundee_artefacts\Release\Soundee.exe') -Destination $destination
     Copy-Item -LiteralPath (Join-Path $projectRoot 'build\Soundee_artefacts\Release\SoundeeEndpointSetup.exe') -Destination $destination

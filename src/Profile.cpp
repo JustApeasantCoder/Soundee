@@ -1,5 +1,7 @@
 #include "Profile.h"
+#include <algorithm>
 #include <bit>
+#include <cctype>
 #include <cmath>
 #include <stdexcept>
 
@@ -23,6 +25,12 @@ Profile Profile::load(const juce::File& file) {
     const auto close = bytes.find("</ProjectHeader>");
     if (close == std::string::npos) throw std::runtime_error("No SoundID project header found.");
     const auto end = close + std::string("</ProjectHeader>").size();
+    // SoundID headers never use a DTD. JUCE expands DTD entities recursively,
+    // so a self-referencing entity in a crafted file would overflow the stack.
+    auto header = bytes.substr(0, end);
+    std::transform(header.begin(), header.end(), header.begin(), [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); });
+    if (header.find("<!doctype") != std::string::npos || header.find("<!entity") != std::string::npos)
+        throw std::runtime_error("Unsupported SoundID container format.");
     auto xml = juce::parseXML(juce::String::fromUTF8(bytes.data(), static_cast<int>(end)));
     if (!xml || !xml->hasTagName("ProjectHeader") || end + 5 > bytes.size()
         || static_cast<unsigned char>(bytes[end]) != 0x1b || bytes.substr(end + 1, 4) != "PEQb")
@@ -77,7 +85,8 @@ Profile Profile::load(const juce::File& file) {
 }
 double interpolate(const Curve& curve, double frequency) {
     if (curve.points.empty()) return 0;
-    if (frequency <= curve.points.front().frequency) return curve.points.front().db;
+    if (std::isnan(frequency)) return curve.points.front().db;
+    if (frequency <=curve.points.front().frequency) return curve.points.front().db;
     if (frequency >= curve.points.back().frequency) return curve.points.back().db;
     auto upper = std::lower_bound(curve.points.begin(), curve.points.end(), frequency,
         [](const Point& p, double f) { return p.frequency < f; });

@@ -13,7 +13,7 @@ juce::Result ComparisonReport::writeCsv(const juce::File& file) const {
 namespace {
 constexpr int order = 14, size = 1 << order;
 struct Spectrum { std::array<std::vector<double>, 2> power; double rate = 0; int windows = 0; };
-juce::Result spectrum(const juce::File& file, Spectrum& result) {
+juce::Result spectrum(const juce::File& file, Spectrum& result, const std::function<bool()>& cancelled) {
     juce::WavAudioFormat wav;
     auto stream = file.createInputStream();
     if (!stream) return juce::Result::fail("The selected recording cannot be opened.");
@@ -26,6 +26,7 @@ juce::Result spectrum(const juce::File& file, Spectrum& result) {
     juce::AudioBuffer<float> audio(2, size); juce::dsp::FFT fft(order);
     std::vector<std::complex<float>> input(size), output(size);
     for (juce::int64 start = 0; start + size <= reader->lengthInSamples; start += size / 2) {
+        if (cancelled && cancelled()) return juce::Result::fail("Comparison cancelled.");
         if (!reader->read(&audio, 0, size, start, true, true)) return juce::Result::fail("A recording could not be read.");
         for (int c = 0; c < 2; ++c) {
             for (int i = 0; i < size; ++i) {
@@ -46,9 +47,10 @@ juce::Result spectrum(const juce::File& file, Spectrum& result) {
     return juce::Result::ok();
 }
 }
-juce::Result ResponseComparison::analyze(const juce::File& reference, const juce::File& soundee, ComparisonReport& target) {
-    Spectrum a, b; auto result = spectrum(reference, a); if (result.failed()) return result;
-    result = spectrum(soundee, b); if (result.failed()) return result;
+juce::Result ResponseComparison::analyze(const juce::File& reference, const juce::File& soundee, ComparisonReport& target,
+    const std::function<bool()>& cancelled) {
+    Spectrum a, b; auto result = spectrum(reference, a, cancelled); if (result.failed()) return result;
+    result = spectrum(soundee, b, cancelled); if (result.failed()) return result;
     if (a.rate != b.rate) return juce::Result::fail("Both recordings must use the same sample rate.");
     ComparisonReport report; std::vector<double> offsets;
     for (double f = 30; f <= std::min(16000., a.rate * .45); f *= std::pow(2., 1. / 12)) {
@@ -163,8 +165,10 @@ juce::var ResponseComparison::runChecks(const juce::File& folder) {
 }
 struct ComparisonPanel::Job : juce::Thread {
     Job(juce::File a, juce::File b) : Thread("Soundee recording comparison"), reference(a), soundee(b) { startThread(); }
-    ~Job() override { stopThread(10000); }
-    void run() override { result = ResponseComparison::analyze(reference, soundee, report); }
+    // The analysis checks threadShouldExit() between FFT windows, so closing the
+    // dialog stops it promptly instead of force-killing the thread.
+    ~Job() override { signalThreadShouldExit(); stopThread(10000); }
+    void run() override { result = ResponseComparison::analyze(reference, soundee, report, [this] { return threadShouldExit(); }); }
     juce::File reference, soundee; ComparisonReport report; juce::Result result = juce::Result::ok();
 };
 ComparisonPanel::ComparisonPanel() {

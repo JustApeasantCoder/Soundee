@@ -46,8 +46,29 @@ Name: "{autodesktop}\Soundee"; Filename: "{app}\Soundee.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\Soundee.exe"; Description: "Launch Soundee"; Flags: nowait postinstall skipifsilent
+; Silent upgrades (e.g. package managers) close the tray app through Restart
+; Manager. Restart it in the background when it is set to start with Windows.
+Filename: "{app}\Soundee.exe"; Parameters: "--background"; Flags: nowait; Check: ShouldRelaunchSilently
+
+[UninstallRun]
+; Remove Soundee's include from Equalizer APO's config.txt so correction does
+; not keep running with no app left to control it. Profiles are preserved.
+Filename: "{app}\Soundee.exe"; Parameters: "--disable-system-eq"; Flags: runhidden waituntilterminated; RunOnceId: "DisableSoundeeSystemEq"
 
 [Code]
+function StartsWithWindows(): Boolean;
+var
+  StartupCommand: String;
+begin
+  Result := RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Soundee', StartupCommand)
+    and (CompareText(StartupCommand, '"' + ExpandConstant('{app}\Soundee.exe') + '" --background') = 0);
+end;
+
+function ShouldRelaunchSilently(): Boolean;
+begin
+  Result := WizardSilent() and StartsWithWindows();
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   StartupCommand: String;

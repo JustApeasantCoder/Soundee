@@ -54,7 +54,10 @@ void Diagnostics::run() {
         for (const auto& record : batch) {
             if (file.getSize() + record.getNumBytesAsUTF8() > 50 * 1024 * 1024) {
                 stream.reset(); auto previous = directory.getChildFile("Soundee.previous.jsonl");
-                if (!previous.existsAsFile() || previous.deleteFile()) file.moveFileTo(previous);
+                const bool rotated = (!previous.existsAsFile() || previous.deleteFile()) && file.moveFileTo(previous);
+                // If the old log is held open elsewhere, start over rather than
+                // growing without bound and reopening on every record.
+                if (!rotated && !file.replaceWithText({})) { file.deleteFile(); }
             }
             if (!stream) { stream = file.createOutputStream(); if (stream) stream->setPosition(file.getSize()); }
             if (stream && !stream->writeText(record, false, false, nullptr)) stream.reset();

@@ -1,5 +1,6 @@
 #include "NativeDsp.h"
 #include "NativeTelemetry.h"
+#include <charconv>
 #include <cstring>
 #include <sstream>
 #include <string>
@@ -16,19 +17,22 @@ struct Plugin {
     bool enabled = false;
     uint64_t token = 0, frames = 0;
     std::array<uint64_t, 2> lastClipAt{};
-    std::array<float, 2> heldPeak{};
+    std::array<float, 2> heldPeak{}, previousPeak{};
     uint64_t holdStartedAt = 0;
     std::string chunk = "SOUNDEE1\n0\n-1\n\n0\n";
     void prepare() noexcept {
         limiter.prepare(rate, ceiling); effect.delay = enabled ? limiter.latency() : 0;
-        for (auto& d : detectors) d.reset(); lastClipAt = {}; heldPeak = {}; holdStartedAt = 0; frames = 0;
+        for (auto& d : detectors) d.reset(); lastClipAt = {}; heldPeak = {}; previousPeak = {}; holdStartedAt = 0; frames = 0;
     }
     void setChunk(const char* data, size_t size) {
         if (!data || size > 32768) return;
         std::istringstream stream(std::string(data, size)); std::string header, flag, db, path, key;
         std::getline(stream, header); std::getline(stream, flag); std::getline(stream, db); std::getline(stream, path); std::getline(stream, key);
         if (header != "SOUNDEE1" || (flag != "0" && flag != "1")) return;
-        const double value = std::stod(db); if (!std::isfinite(value) || value < -12 || value > 0) return;
+        // from_chars is locale-independent; another plug-in in the audio engine
+        // may have changed the CRT locale to one with a decimal comma.
+        double value = 0; const auto parsed = std::from_chars(db.data(), db.data() + db.size(), value);
+        if (parsed.ec != std::errc() || !std::isfinite(value) || value < -12 || value > 0) return;
         const auto fingerprint = std::stoull(key, nullptr, 16);
         enabled = flag == "1"; ceiling = value; token = fingerprint; chunk.assign(data, size);
         telemetry.close();
@@ -50,7 +54,7 @@ intptr_t __cdecl dispatchEffect(NativeEffect* effect, int32_t opcode, int32_t in
         case 6: text(pointer, index == 0 ? "" : "dBFS", 8); return 1;
         case 7: { const auto valueText = std::to_string(index == 0 ? p.enabled : p.ceiling); text(pointer, valueText.c_str(), 8); return 1; }
         case 8: text(pointer, index == 0 ? "Enabled" : "Ceiling", 8); return 1;
-        case 10: if (std::isfinite(option) && option >= 8000 && option <= 384000) { p.rate = option; p.prepare(); } return 1;
+        case 10: if (std::isfinite(option) && option >= 8000 && option <= 768000) { p.rate = option; p.prepare(); } return 1;
         case 11: return 1;
         case 12: if (value) p.prepare(); return 1;
         case 23: if (pointer) *static_cast<void**>(pointer) = p.chunk.data(); return static_cast<intptr_t>(p.chunk.size());
@@ -91,10 +95,13 @@ void __cdecl processEffect(NativeEffect* effect, float** inputs, float** outputs
     }
     for (size_t c = 0; c < 2; ++c) rms[c] = static_cast<float>(std::sqrt(energy[c] / count));
     const auto now = GetTickCount64();
-    if (now - p.holdStartedAt > 100) { p.heldPeak = {}; p.holdStartedAt = now; }
+    // Publish the current and the previous 100 ms window. A reader polling at
+    // least every 100 ms sees every peak in one of them.
+    if (now - p.holdStartedAt > 100) { p.previousPeak = p.heldPeak; p.heldPeak = {}; p.holdStartedAt = now; }
     for (size_t c = 0; c < 2; ++c) { p.heldPeak[c] = std::max(p.heldPeak[c], peak[c]); if (peak[c] >= 1) p.lastClipAt[c] = now; }
     p.frames += count;
-    p.telemetry.publish(p.token, p.frames, p.rate, p.heldPeak, rms, p.lastClipAt,
+    const std::array<float, 2> published {std::max(p.heldPeak[0], p.previousPeak[0]), std::max(p.heldPeak[1], p.previousPeak[1])};
+    p.telemetry.publish(p.token, p.frames, p.rate, published, rms, p.lastClipAt,
         p.enabled ? static_cast<float>(p.limiter.reductionDb()) : 0, p.effect.delay);
 }
 }

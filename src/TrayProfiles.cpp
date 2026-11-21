@@ -146,7 +146,7 @@ juce::Result MainComponent::saveTrayConfiguration(const ListeningProfiles& edite
         preset.trayCycle = row.trayCycle && preset.outputGuid.isNotEmpty();
         preset.trayInactiveVolume = row.trayInactiveVolume; preset.trayActiveVolume = row.trayActiveVolume; break;
     }
-    const auto result = saveSettings();
+    const auto result = saveSettings(false);
     if (result.failed()) {
         library = previous;
         if (preferences) preferences->setValue("listeningProfiles", previous.serialize());
@@ -156,10 +156,9 @@ juce::Result MainComponent::saveTrayConfiguration(const ListeningProfiles& edite
     rebuildProfileList(); recordDesktopEvent("desktop.tray.settings.changed", "Tray profile switching settings saved");
     return result;
 }
-void MainComponent::cycleTrayProfile() {
-    if (noDevice || !library.traySwitchEnabled) return;
-    const auto result = cycleTrayProfileWith(SystemEq::outputs(), OutputSwitch::activate);
-    if (result.failed()) showError(result.getErrorMessage());
+juce::Result MainComponent::cycleTrayProfile() {
+    if (noDevice || !library.traySwitchEnabled) return juce::Result::ok();
+    return cycleTrayProfileWith(SystemEq::outputs(), OutputSwitch::activate);
 }
 juce::Result MainComponent::cycleTrayProfileWith(std::vector<OutputEndpoint> outputs,
     const std::function<juce::Result(const juce::String&, int, int)>& activate,
@@ -169,7 +168,9 @@ juce::Result MainComponent::cycleTrayProfileWith(std::vector<OutputEndpoint> out
     const auto index = library.nextTrayPreset(connected);
     if (index < 0) return juce::Result::fail("No other selected tray profile has a connected playback device. Open Tray profile switching to choose profiles, or reconnect a device.");
     const auto target = library.presets[static_cast<size_t>(index)];
-    OutputEndpoint destination; int inactiveVolume = 0;
+    // Without a profile for the outgoing device there is no configured leaving
+    // volume, so leave that device's Windows volume and mute state alone.
+    OutputEndpoint destination; int inactiveVolume = OutputSwitch::keepVolume;
     for (const auto& output : outputs) {
         if (output.guid.equalsIgnoreCase(target.outputGuid)) destination = output;
         if (output.isDefault) {
