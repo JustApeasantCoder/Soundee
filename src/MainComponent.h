@@ -52,6 +52,7 @@ private:
     juce::Result updateSystemEq(bool reportErrors = true);
     void refreshSystemEq();
     void setupBackend();
+    void restartWindowsAudio();
     juce::String systemEqDescription() const;
     void rebuild();
     Settings settings() const;
@@ -124,6 +125,9 @@ private:
     bool pendingActivationCancelled = false;
     void* endpointProcess = nullptr;
     void* installerProcess = nullptr;
+    void* audioRestartProcess = nullptr;
+    juce::String audioRestartRequest;
+    double audioRestartStartedAt = 0;
     std::unique_ptr<BackendDownload> backendDownload;
     juce::String backendRequest;
     double backendStartedAt = 0;

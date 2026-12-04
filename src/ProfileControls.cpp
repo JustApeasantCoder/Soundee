@@ -323,6 +323,7 @@ void MainComponent::showMenu() {
     menu.addItem(7, "Duplicate profile", libraryWritable && getNumRows() < 128);
     menu.addItem(4, "Swap left / right channels", libraryWritable, swapButton.getToggleState());
     menu.addSeparator(); menu.addSectionHeader("Tools & diagnostics"); menu.addItem(3, "Open diagnostic logs"); menu.addItem(11, "Compare SoundID / Soundee recordings"); menu.addItem(12, "Verify installed EQ backend", !verification);
+    menu.addItem(17, "Restart Windows audio", !noDevice && audioRestartProcess == nullptr);
     menu.addSeparator(); menu.addSectionHeader("App settings"); menu.addItem(13, "Start with Windows", true, StartupRegistration::enabled()); menu.addItem(14, "Minimize and close to tray", true, closeToTray);
     menu.addItem(15, "Meter combined Windows output", true, meterWindowsMix);
     menu.addItem(16, "Tray profile switching...", libraryWritable);
@@ -348,6 +349,7 @@ void MainComponent::showMenu() {
         if (item == 14) safe->setCloseToTray(!safe->closesToTray());
         if (item == 15) { safe->meterWindowsMix = !safe->meterWindowsMix; safe->meterPanel.reset(); safe->saveSettings(); }
         if (item == 16) safe->showTraySettings();
+        if (item == 17) safe->restartWindowsAudio();
         if (item == 5 && safe->library.selected()) {
             auto* dialog = new juce::AlertWindow("Rename profile", "Choose a name for this listening profile.", juce::MessageBoxIconType::NoIcon);
             dialog->addTextEditor("name", safe->library.selected()->name); dialog->addButton("Save", 1); dialog->addButton("Cancel", 0);

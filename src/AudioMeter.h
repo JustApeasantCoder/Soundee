@@ -31,6 +31,8 @@ public:
     explicit SystemAudioMeter(Diagnostics&);
     ~SystemAudioMeter() override;
     void selectEndpoint(const juce::String& endpointId);
+    // Reopens the loopback capture, for example after Windows audio restarts.
+    void reconnect();
     StereoLevels levels;
     std::atomic<bool> online {false};
     std::atomic<double> sampleRate {0};

@@ -59,6 +59,7 @@ void SystemAudioMeter::selectEndpoint(const juce::String& id) {
     if (requestedId == id) return;
     requestedId = id; generation.fetch_add(1); SetEvent(native->wake);
 }
+void SystemAudioMeter::reconnect() { generation.fetch_add(1); SetEvent(native->wake); }
 void SystemAudioMeter::run() {
     using Microsoft::WRL::ComPtr;
     const auto initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);

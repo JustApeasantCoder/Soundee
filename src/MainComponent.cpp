@@ -13,7 +13,7 @@ class SystemPanel : public juce::Component, private juce::Timer {
 public:
     SystemPanel(const std::vector<OutputEndpoint>& outputs, const juce::String& selected,
         std::function<void(const OutputEndpoint&)> enable, std::function<void()> disable,
-        std::function<void()> setup, std::function<juce::String()> description)
+        std::function<void()> setup, std::function<void()> restart, std::function<juce::String()> description)
         : endpoints(outputs), describe(std::move(description)) {
         setLookAndFeel(&look);
         for (auto* label : {&title, &details, &notes}) label->setColour(juce::Label::textColourId, ink);
@@ -28,17 +28,19 @@ public:
         notes.setText("1. Choose the device used by your audio apps.\n"
                       "2. Enable EQ for that device. Windows may ask for administrator access.\n"
                       "3. Play audio to confirm processing in Soundee.\n\n"
-                      "Use shared-mode playback. Newly installed effects may need a Windows audio restart. Other existing audio effects stay enabled.", juce::dontSendNotification);
+                      "Use shared-mode playback. Newly installed effects may need a Windows audio restart: use Restart Windows audio. Other existing audio effects stay enabled.", juce::dontSendNotification);
         notes.setJustificationType(juce::Justification::topLeft);
         notes.setColour(juce::Label::textColourId, muted);
         title.setFont(juce::Font(16.f));
         selector.setTooltip("EQ applies only to the chosen playback device. Choosing a device here does not change the Windows default output.");
         setupButton.setTooltip("Install the audio backend, or open its device selector if it is already installed.");
-        for (auto* button : {&enableButton, &disableButton, &setupButton}) addAndMakeVisible(button);
+        restartButton.setTooltip("Restart the Windows audio services to load newly installed or reattached audio effects. "
+            "All sound stops for a few seconds. Windows asks for administrator access.");
+        for (auto* button : {&enableButton, &disableButton, &setupButton, &restartButton}) addAndMakeVisible(button);
         enableButton.onClick = [this, enable] { const int index = selector.getSelectedId() - 1;
             if (index >= 0 && index < static_cast<int>(endpoints.size())) enable(endpoints[static_cast<size_t>(index)]); };
-        disableButton.onClick = std::move(disable); setupButton.onClick = std::move(setup);
-        setSize(720, 430); startTimerHz(4); timerCallback();
+        disableButton.onClick = std::move(disable); setupButton.onClick = std::move(setup); restartButton.onClick = std::move(restart);
+        setSize(720, 474); startTimerHz(4); timerCallback();
     }
     ~SystemPanel() override { stopTimer(); setLookAndFeel(nullptr); }
     void paint(juce::Graphics& graphics) override { graphics.fillAll(background); graphics.setColour(ui::surface); graphics.fillRoundedRectangle(24.f, 99.f, 672.f, 100.f, 8.f); }
@@ -46,13 +48,13 @@ public:
         title.setBounds(24, 16, 672, 26); selector.setBounds(24, 49, 672, 36);
         details.setBounds(34, 104, 652, 90); notes.setBounds(24, 213, 672, 138);
         enableButton.setBounds(24, 371, 172, 36); disableButton.setBounds(208, 371, 172, 36);
-        setupButton.setBounds(484, 371, 212, 36);
+        setupButton.setBounds(484, 371, 212, 36); restartButton.setBounds(484, 419, 212, 36);
     }
     void runChecks() {
         if (selector.getSelectedId() != 0 || enableButton.isEnabled()) throw std::runtime_error("System output was selected without user choice");
         selector.setSelectedId(1); timerCallback();
         if (!enableButton.isEnabled()) throw std::runtime_error("System enable was not available after choosing an output");
-        enableButton.onClick(); disableButton.onClick(); setupButton.onClick();
+        enableButton.onClick(); disableButton.onClick(); setupButton.onClick(); restartButton.onClick();
     }
 private:
     void timerCallback() override { details.setText(describe(), juce::dontSendNotification); enableButton.setEnabled(selector.getSelectedId() > 0); }
@@ -60,7 +62,8 @@ private:
     std::function<juce::String()> describe;
     juce::ComboBox selector;
     juce::Label title, details, notes;
-    juce::TextButton enableButton {"Enable / update EQ"}, disableButton {"Disable EQ"}, setupButton {"Audio backend setup..."};
+    juce::TextButton enableButton {"Enable / update EQ"}, disableButton {"Disable EQ"}, setupButton {"Audio backend setup..."},
+        restartButton {"Restart Windows audio"};
     ui::LookAndFeel look;
 };
 }
@@ -243,6 +246,7 @@ MainComponent::~MainComponent() {
     backendDownload.reset();
     if (installerProcess) CloseHandle(static_cast<HANDLE>(installerProcess));
     if (endpointProcess) CloseHandle(static_cast<HANDLE>(endpointProcess));
+    if (audioRestartProcess) CloseHandle(static_cast<HANDLE>(audioRestartProcess));
     stopTimer();
     setLookAndFeel(nullptr);
 }
@@ -376,6 +380,22 @@ void MainComponent::timerCallback() {
                 : "Endpoint setup failed. Open Backend setup to check the Equalizer APO installation.");
         }
     }
+    if (audioRestartProcess && WaitForSingleObject(static_cast<HANDLE>(audioRestartProcess), 0) == WAIT_OBJECT_0) {
+        DWORD code = 8; GetExitCodeProcess(static_cast<HANDLE>(audioRestartProcess), &code);
+        CloseHandle(static_cast<HANDLE>(audioRestartProcess)); audioRestartProcess = nullptr;
+        const bool restarted = code == 0;
+        logs.event("system_eq", restarted ? "system_eq.audio_restart.completed" : "system_eq.audio_restart.failed",
+            "[System EQ] Windows audio restart finished", restarted ? "success" : "failed",
+            fields({{"exit_code", static_cast<int>(code)}}), audioRestartRequest,
+            juce::Time::getMillisecondCounterHiRes() - audioRestartStartedAt, restarted ? "" : "audio_restart_failed");
+        // The endpoint service restarted (fully or partly): register for device
+        // changes again, reopen the meter and list the outputs again now.
+        notifications = std::make_unique<EndpointNotifications>();
+        if (windowsMeter) windowsMeter->reconnect();
+        nextSystemRefresh = 0;
+        if (restarted) { endpointNeedsRestart = false; status = "Windows audio restarted | audio effects reloaded."; }
+        else showError("Windows audio could not be fully restarted. Restart Windows to reload the audio effects.");
+    }
     if (!noDevice && ((notifications && notifications->consumeChange()) || juce::Time::getMillisecondCounterHiRes() >= nextSystemRefresh)) {
         bool enumerated = false; auto outputs = SystemEq::outputs(&enumerated);
         if (!enumerated) {
@@ -458,6 +478,7 @@ juce::String MainComponent::systemEqDescription() const {
     if (backendDownload) return "Downloading verified Equalizer APO installer | " + juce::String(100.0 * backendDownload->downloaded.load() / 11980366, 0) + "%";
     if (installerProcess) return "Complete the Equalizer APO installer; return here to enable your speaker output.";
     if (endpointProcess) return "Attaching Equalizer APO to the selected speaker output...";
+    if (audioRestartProcess) return "Restarting Windows audio | sound returns in a few seconds...";
     if (systemDirectory == juce::File())
         return "Backend required | install Equalizer APO using Backend setup.";
     if (!systemState.configured) return "System EQ is off | choose your speaker output, then enable.";
@@ -467,7 +488,7 @@ juce::String MainComponent::systemEqDescription() const {
         return "Correction targets an unavailable APO stage | use Enable/update to repair.";
     return processingDescription() + "\nProfile: " + systemState.profileName
         + (systemState.limiterEnabled ? (systemState.stage == ApoStage::preMix ? " | Limiter per stream (pre-mix)" : " | Output limiter") : " | Limiter off")
-        + (endpointNeedsRestart ? "\nRestart Windows audio or Windows to load the new endpoint effect." : "");
+        + (endpointNeedsRestart ? "\nClick Restart Windows audio (or restart Windows) to load the new endpoint effect." : "");
 }
 void MainComponent::refreshSystemEq() {
     if (noDevice) return;
@@ -503,7 +524,7 @@ juce::Result MainComponent::updateSystemEq(bool reportErrors) {
     return result;
 }
 void MainComponent::enableSystemEq(const OutputEndpoint& chosen) {
-    if (endpointProcess || backendDownload || installerProcess) return;
+    if (endpointProcess || backendDownload || installerProcess || audioRestartProcess) return;
     if (!profile) { showError("Select a listening profile first."); return; }
     systemDirectory = SystemEq::configDirectory();
     if (!SystemEq::installDirectory().exists() || systemDirectory == juce::File()) {
@@ -607,6 +628,7 @@ void MainComponent::showSystemEq() {
         [safe](const OutputEndpoint& output) { if (safe) safe->enableSystemEq(output); },
         [safe] { if (safe) safe->disableSystemEq(); },
         [safe] { if (safe) safe->setupBackend(); },
+        [safe] { if (safe) safe->restartWindowsAudio(); },
         [safe] { return safe ? safe->systemEqDescription() : juce::String(); }));
     dialog.useNativeTitleBar = true; dialog.resizable = false; dialog.launchAsync();
 }
@@ -622,6 +644,25 @@ void MainComponent::setupBackend() {
     backendRequest = juce::Uuid().toString(); backendStartedAt = juce::Time::getMillisecondCounterHiRes();
     logs.event("system_eq", "system_eq.backend.download.started", "[System EQ] Downloading official backend installer", "running", {}, backendRequest);
     backendDownload = std::make_unique<BackendDownload>(cache); backendDownload->startThread();
+}
+void MainComponent::restartWindowsAudio() {
+    if (noDevice) return;
+    if (audioRestartProcess) { status = "Windows audio is already restarting."; return; }
+    if (endpointProcess || installerProcess) { showError("Wait for the backend or endpoint setup to finish, then restart Windows audio."); return; }
+    const auto helper = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getSiblingFile("SoundeeEndpointSetup.exe");
+    if (!helper.existsAsFile()) { showError("SoundeeEndpointSetup.exe is missing. Extract the complete Soundee package and retry."); return; }
+    const auto file = SystemEq::nativePath(helper);
+    if (file.isEmpty()) { showError("Unable to resolve the endpoint helper's Windows path."); return; }
+    audioRestartRequest = juce::Uuid().toString(); audioRestartStartedAt = juce::Time::getMillisecondCounterHiRes();
+    logs.event("system_eq", "system_eq.audio_restart.started", "[System EQ] Restarting Windows audio", "running", {}, audioRestartRequest);
+    SHELLEXECUTEINFOW launch {}; launch.cbSize = sizeof(launch); launch.fMask = SEE_MASK_NOCLOSEPROCESS;
+    launch.lpVerb = L"runas"; launch.lpFile = file.toWideCharPointer(); launch.lpParameters = L"--restart-audio"; launch.nShow = SW_HIDE;
+    if (ShellExecuteExW(&launch) && launch.hProcess) { audioRestartProcess = launch.hProcess; status = "Restarting Windows audio | sound returns in a few seconds..."; }
+    else {
+        logs.event("system_eq", "system_eq.audio_restart.cancelled", "[System EQ] Windows audio restart did not start", "degraded", {}, audioRestartRequest,
+            juce::Time::getMillisecondCounterHiRes() - audioRestartStartedAt, "elevation_cancelled_or_failed");
+        status = "Windows audio restart was cancelled.";
+    }
 }
 bool MainComponent::isInterestedInFileDrag(const juce::StringArray& files) {
     return files.size() == 1 && (files[0].endsWithIgnoreCase(".swproj") || files[0].endsWithIgnoreCase(".soundee"));
@@ -741,10 +782,10 @@ juce::var MainComponent::runUiChecks(const juce::File& input, const juce::File& 
     followWindows.setToggleState(true, juce::dontSendNotification);
     OutputEndpoint fixtureOutput; fixtureOutput.guid = "{11111111-2222-3333-4444-555555555555}";
     fixtureOutput.name = "Speaker output (test fixture)";
-    bool enabled = false, disabled = false, setupInvoked = false;
+    bool enabled = false, disabled = false, setupInvoked = false, restartInvoked = false;
     SystemPanel panel({fixtureOutput}, {}, [&](const OutputEndpoint& output) { enabled = output.guid == fixtureOutput.guid; },
-        [&] { disabled = true; }, [&] { setupInvoked = true; }, [] { return "System EQ is off | choose your speaker output, then enable."; });
-    panel.runChecks(); ensure(enabled && disabled && setupInvoked, "System EQ panel actions failed");
+        [&] { disabled = true; }, [&] { setupInvoked = true; }, [&] { restartInvoked = true; }, [] { return "System EQ is off | choose your speaker output, then enable."; });
+    panel.runChecks(); ensure(enabled && disabled && setupInvoked && restartInvoked, "System EQ panel actions failed");
     auto panelStream = folder.getChildFile("system-panel.png").createOutputStream();
     if (panelStream) { panelStream->setPosition(0); panelStream->truncate(); }
     ensure(panelStream && juce::PNGImageFormat().writeImageToStream(panel.createComponentSnapshot(panel.getLocalBounds(), true, 1.5f), *panelStream), "System panel screenshot failed");

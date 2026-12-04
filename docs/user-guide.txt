@@ -167,6 +167,11 @@ native setup helper and Windows' administrator prompt. It preserves the
 driver's original effects using APO's own installation code and registry
 backups. Newly attached effects may require restarting Windows audio or
 Windows. Backend setup does not restart audio, reboot, or change the default output.
+
+Restart Windows audio (System-wide EQ window, or More > Tools & diagnostics)
+restarts the Windows audio services after an administrator prompt. Use it when
+the EQ stops working after you reinstall or reattach the audio backend. All
+sound stops for a few seconds. If a service does not restart, restart Windows.
 Ensure the applications you want to calibrate use the selected speaker output.
 
 The configuration selects the endpoint by GUID, applies separate L/R curves
