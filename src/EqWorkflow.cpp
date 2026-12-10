@@ -34,7 +34,10 @@ void MainComponent::undoEq(bool redo) {
     logs.event("eq", redo ? "eq.redone" : "eq.undone", "[EQ] Edit history restored", "success", fields({{"profile_id", library.selectedId}}));
 }
 bool MainComponent::keyPressed(const juce::KeyPress& key) {
-    if (!libraryWritable || !key.getModifiers().isCtrlDown()) return false;
+    if (!key.getModifiers().isCtrlDown()) return false;
+    if (key.getModifiers().isShiftDown() && key.getKeyCode() == 'C') { copyEq(); return true; }
+    if (!libraryWritable) return false;
+    if (key.getModifiers().isShiftDown() && key.getKeyCode() == 'V') { pasteEq(); return true; }
     if (key.getKeyCode() == 'Z') { undoEq(key.getModifiers().isShiftDown()); return true; }
     if (key.getKeyCode() == 'Y') { undoEq(true); return true; }
     return false;
@@ -58,6 +61,32 @@ void MainComponent::showSnapshotMenu() {
     juce::PopupMenu menu; menu.addItem(1, "Store current EQ in A"); menu.addItem(2, "Store current EQ in B");
     auto safe = juce::Component::SafePointer<MainComponent>(this);
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&snapshotButton), [safe](int item) { if (safe && item) safe->storeSnapshot(item - 1); });
+}
+void MainComponent::copyEq() {
+    const auto* p = library.selected(); if (!p || gestureInProgress || draggedBand >= 0) return;
+    if (dirty) rebuild();
+    copiedEq = CopiedEq{customBands, customButton.getToggleState(), p->name};
+    status = "Custom EQ copied from " + p->name + " (" + juce::String(static_cast<int>(customBands.size())) + " bands)";
+    statusLabel.setText(status, juce::dontSendNotification);
+    logs.event("eq", "eq.copied", "[EQ] Custom EQ copied", "success",
+        fields({{"profile_id", p->id}, {"custom_bands", static_cast<int>(customBands.size())}}));
+}
+void MainComponent::pasteEq() {
+    // Same guards as undo: a held drag or a pending profile switch would edit
+    // the pasted EQ or the wrong profile.
+    if (!copiedEq || !libraryWritable || !library.selected()) return;
+    if (gestureInProgress || draggedBand >= 0 || controlsLockedForSwitch) {
+        status = "Finish the current edit, then paste the custom EQ again."; statusLabel.setText(status, juce::dontSendNotification); return;
+    }
+    if (dirty) rebuild();
+    histories[library.selectedId].commit(settings());
+    auto pasted = settings(); pasted.bands = copiedEq->bands; pasted.customEnabled = copiedEq->enabled;
+    selectedBand = pasted.bands.empty() ? -1 : 0;
+    applySettings(pasted);
+    status = "Custom EQ pasted from " + copiedEq->profileName + (copiedEq->enabled ? juce::String() : juce::String(" (bypassed)")) + " | Ctrl+Z to undo";
+    statusLabel.setText(status, juce::dontSendNotification);
+    logs.event("eq", "eq.pasted", "[EQ] Custom EQ pasted", "success",
+        fields({{"profile_id", library.selectedId}, {"custom_bands", static_cast<int>(pasted.bands.size())}}));
 }
 void MainComponent::duplicateProfile() {
     if (!library.selected() || getNumRows() >= 128) return;

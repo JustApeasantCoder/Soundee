@@ -756,6 +756,17 @@ juce::var MainComponent::runUiChecks(const juce::File& input, const juce::File& 
     handleDefaultOutput(headphones);
     ensure(profile->flatResponse && customBands.size() == 1 && customBands[0].gain == 2 && settings().headroomOffset == -2,
         "Headphone custom EQ and headroom offset were not saved independently");
+    copyEq(); const auto headphoneId = library.selectedId;
+    for (int i = 0; i < getNumRows(); ++i) if (library.presets[static_cast<size_t>(i)].id == speakerPreset.id) selectPreset(i);
+    const auto speakerHeadroom = settings().headroomOffset;
+    pasteEq();
+    ensure(library.selectedId == speakerPreset.id && !profile->flatResponse && customBands.size() == 1 && customBands[0].gain == 2
+        && settings().headroomOffset == speakerHeadroom && library.selected()->settings.bands.size() == 1 && library.selected()->settings.bands[0].gain == 2,
+        "Paste custom EQ did not copy only the custom bands into the other profile");
+    undoEq(false);
+    ensure(customBands.size() == 1 && customBands[0].gain == -3 && library.selected()->settings.bands[0].gain == -3, "Undo did not revert pasted custom EQ");
+    for (int i = 0; i < getNumRows(); ++i) if (library.presets[static_cast<size_t>(i)].id == headphoneId) selectPreset(i);
+    ensure(customBands.size() == 1 && customBands[0].gain == 2, "Copy custom EQ changed the source profile");
     library.followWindows = false; handleDefaultOutput(speakers);
     ensure(library.selectedId == headphonePreset.id, "Follow Windows off still switched profiles");
     library.followWindows = true; lastDefaultGuid.clear(); handleDefaultOutput(speakers);

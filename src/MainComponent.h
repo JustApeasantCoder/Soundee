@@ -92,6 +92,8 @@ private:
     void storeSnapshot(int slot);
     void selectSnapshot(int slot);
     void showSnapshotMenu();
+    void copyEq();
+    void pasteEq();
     void duplicateProfile();
     void exportProfiles(bool all);
     void chooseBackup();
@@ -158,6 +160,9 @@ private:
     std::array<uint64_t, 2> nativeClipBaseline{};
     std::unique_ptr<EndpointNotifications> notifications;
     std::map<juce::String, EqHistory> histories;
+    // Custom EQ copied with "Copy custom EQ", for pasting into another profile.
+    struct CopiedEq { std::vector<EqBand> bands; bool enabled = true; juce::String profileName; };
+    std::optional<CopiedEq> copiedEq;
     bool gestureInProgress = false, historyRestoring = false, closeToTray = true, settingsSaveFailed = false;
     bool shuttingDown = false, controlsLockedForSwitch = false, systemSyncFailed = false;
     double systemSyncRetryAt = 0;

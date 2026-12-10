@@ -142,6 +142,12 @@ buttons to recall a snapshot. Save snapshot lets you overwrite either snapshot. 
 snapshots include correction, bands, headroom and limiter settings and are saved
 with the profile. Profiles can use A/B independently.
 
+To use the same custom EQ in another profile, choose More > Copy custom EQ
+(Ctrl+Shift+C), select the other profile, then choose More > Paste custom EQ
+(Ctrl+Shift+V). Paste replaces only the custom EQ bands and the Custom EQ
+on/off state. Calibration, headroom, limiter and output settings stay the same.
+Ctrl+Z undoes a paste. The copied EQ is kept until Soundee closes.
+
 Imported calibration files are copied into %LOCALAPPDATA%\Soundee\calibrations
 and verified by SHA-256. Soundee uses that private copy and leaves the original
 unchanged. Existing external calibration paths are retained on selection.

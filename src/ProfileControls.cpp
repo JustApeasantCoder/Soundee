@@ -322,6 +322,9 @@ void MainComponent::showMenu() {
     menu.addSeparator(); menu.addSectionHeader("Current profile"); menu.addItem(5, "Rename profile", libraryWritable); menu.addItem(6, "Remove profile", libraryWritable && getNumRows() > 1);
     menu.addItem(7, "Duplicate profile", libraryWritable && getNumRows() < 128);
     menu.addItem(4, "Swap left / right channels", libraryWritable, swapButton.getToggleState());
+    menu.addItem(18, "Copy custom EQ (Ctrl+Shift+C)");
+    menu.addItem(19, copiedEq ? "Paste custom EQ from " + copiedEq->profileName + " (Ctrl+Shift+V)" : juce::String("Paste custom EQ (Ctrl+Shift+V)"),
+        libraryWritable && copiedEq.has_value());
     menu.addSeparator(); menu.addSectionHeader("Tools & diagnostics"); menu.addItem(3, "Open diagnostic logs"); menu.addItem(11, "Compare SoundID / Soundee recordings"); menu.addItem(12, "Verify installed EQ backend", !verification);
     menu.addItem(17, "Restart Windows audio", !noDevice && audioRestartProcess == nullptr);
     menu.addSeparator(); menu.addSectionHeader("App settings"); menu.addItem(13, "Start with Windows", true, StartupRegistration::enabled()); menu.addItem(14, "Minimize and close to tray", true, closeToTray);
@@ -333,7 +336,7 @@ void MainComponent::showMenu() {
     const auto menuProfileId = library.selectedId;
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&menuButton), [safe, menuProfileId](int item) {
         if (!safe) return;
-        const bool profileAction = item == 1 || item == 2 || item == 4 || item == 5 || item == 6 || item == 7 || item == 8;
+        const bool profileAction = item == 1 || item == 2 || item == 4 || item == 5 || item == 6 || item == 7 || item == 8 || item == 18 || item == 19;
         if (profileAction && safe->library.selectedId != menuProfileId) {
             safe->status = "The selected profile changed while the menu was open. Nothing was changed; choose the action again.";
             safe->statusLabel.setText(safe->status, juce::dontSendNotification); return;
@@ -350,6 +353,7 @@ void MainComponent::showMenu() {
         if (item == 15) { safe->meterWindowsMix = !safe->meterWindowsMix; safe->meterPanel.reset(); safe->saveSettings(); }
         if (item == 16) safe->showTraySettings();
         if (item == 17) safe->restartWindowsAudio();
+        if (item == 18) safe->copyEq(); if (item == 19) safe->pasteEq();
         if (item == 5 && safe->library.selected()) {
             auto* dialog = new juce::AlertWindow("Rename profile", "Choose a name for this listening profile.", juce::MessageBoxIconType::NoIcon);
             dialog->addTextEditor("name", safe->library.selected()->name); dialog->addButton("Save", 1); dialog->addButton("Cancel", 0);
